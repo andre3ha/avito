@@ -1,0 +1,17 @@
+.env
+ai/.env
+.venv/
+__pycache__/
+.DS_Store
+coverage.out
+.coverage
+htmlcov/
+node_modules/
+
+# Сборка и отчёты, которые не храним
+/ai-buddy
+frontend/coverage/
+coverage/ai.json
+.pytest_cache/
+*.pyc
+eval_report.json
