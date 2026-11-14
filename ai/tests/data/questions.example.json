@@ -1,0 +1,17 @@
+[
+  {"user_id":"intern-1","query":"Что делать на первой неделе стажировки Backend Go?","expected_doc_title":"Первая неделя","expected_track":"backend-go"},
+  {"user_id":"intern-1","query":"Как настроить avito-cli и Stash?","expected_doc_title":"Первая неделя","expected_track":"backend-go"},
+  {"user_id":"intern-1","query":"Для чего нужны SPT и Zero Bug Policy?","expected_doc_title":"Первая неделя","expected_track":"backend-go"},
+  {"user_id":"intern-1","query":"Как оформить отгул на один день?","expected_doc_title":"Отгулы"},
+  {"user_id":"intern-1","query":"Что такое Grafana и как её получить?","expected_doc_title":"Инструменты","expected_track":"backend-go"},
+  {"user_id":"intern-2","query":"Как запустить Frontend-проект локально?","expected_doc_title":"Первая неделя","expected_track":"frontend"},
+  {"user_id":"intern-2","query":"Где изучать компоненты дизайн-системы?","expected_doc_title":"Инструменты","expected_track":"frontend"},
+  {"user_id":"intern-2","query":"Как получить доступ в Jira?","expected_doc_title":"Доступы по командам и трекам"},
+  {"user_id":"intern-2","query":"Как вести конспект встреч с наставником?","expected_doc_title":"Чек-лист новичка"},
+  {"user_id":"intern-2","query":"Какие цели обсудить с руководителем в начале?","expected_doc_title":"Первая неделя","expected_track":"frontend"},
+  {"user_id":"intern-3","query":"Что QA должен проверить в первые дни?","expected_doc_title":"Первая неделя","expected_track":"qa"},
+  {"user_id":"intern-3","query":"Как команда ведёт баги, SPT и Zero Bug Policy?","expected_doc_title":"Первая неделя","expected_track":"qa"},
+  {"user_id":"intern-3","query":"Зачем нужны Postman и Swagger?","expected_doc_title":"Инструменты","expected_track":"qa"},
+  {"user_id":"intern-3","query":"Когда обращаться к наставнику с вопросом по задаче?","expected_doc_title":"Когда обращаться к наставнику"},
+  {"user_id":"intern-3","query":"Как передать вопрос наставнику, если ассистент не помог?","expected_doc_title":"Когда обращаться к наставнику"}
+]
