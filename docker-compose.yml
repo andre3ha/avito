@@ -1,0 +1,92 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg16
+    container_name: ai-buddy-postgres
+    environment:
+      POSTGRES_USER: buddy
+      POSTGRES_PASSWORD: buddy
+      POSTGRES_DB: buddy
+    ports: ["5432:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./initdb:/docker-entrypoint-initdb.d
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U buddy -d buddy"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  api:
+    build: .
+    container_name: ai-buddy-api
+    depends_on:
+      postgres: { condition: service_healthy }
+    ports: ["8080:8080"]
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://buddy:buddy@postgres:5432/buddy?sslmode=disable"
+      CHECKLIST_PATH: "/app/avito_checklist.json"
+      TRACKS_PATH: "/app/avito_tracks.json"
+    restart: unless-stopped
+
+  # Локальные эмбеддинги — необязательно. По умолчанию эмбеддинги идут через OpenRouter (та же bge-m3).
+  # Включить: EMBEDDING_PROVIDER=ollama в ai/.env и docker compose --profile ollama up --build -d
+  ollama:
+    image: ollama/ollama:latest
+    container_name: ai-buddy-ollama
+    profiles: ["ollama"]
+    volumes:
+      - ollama:/root/.ollama
+    healthcheck:
+      test: ["CMD", "ollama", "list"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  ollama-pull:
+    image: ollama/ollama:latest
+    profiles: ["ollama"]
+    depends_on:
+      ollama: { condition: service_healthy }
+    environment:
+      OLLAMA_HOST: "http://ollama:11434"
+    entrypoint: ["ollama", "pull", "bge-m3"]
+    restart: "no"
+
+  ai:
+    build: ./ai
+    container_name: ai-buddy-ai
+    depends_on:
+      api: { condition: service_started }
+      postgres: { condition: service_healthy }
+    ports: ["8000:8000"]
+    env_file: ./ai/.env
+    environment:
+      API_URL: "http://api:8080/api/v1"
+      DATABASE_URL: "postgresql://buddy:buddy@postgres:5432/buddy"
+      OLLAMA_URL: "http://ollama:11434"
+    restart: unless-stopped
+
+  frontend:
+    build: ./frontend
+    container_name: ai-buddy-frontend
+    depends_on: [api, ai]
+    ports: ["3000:80"]
+    restart: unless-stopped
+
+  test:
+    build:
+      context: .
+      target: test
+    container_name: ai-buddy-test
+    depends_on:
+      postgres: { condition: service_healthy }
+    environment:
+      TEST_DATABASE_URL: "postgres://buddy:buddy@postgres:5432/buddy_test?sslmode=disable"
+    command: ["sh", "-c", "go test ./... -count=1 -coverprofile=coverage.out && go tool cover -func=coverage.out"]
+    profiles: ["test"]
+    restart: "no"
+
+volumes:
+  pgdata:
+  ollama:

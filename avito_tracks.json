@@ -1,0 +1,85 @@
+{
+  "tracks": [
+    {
+      "id": "backend-go",
+      "name": "Backend (Go)",
+      "family": "Engineering",
+      "duration": "6 месяцев",
+      "stack": ["Go", "PostgreSQL", "Redis", "Kafka"],
+      "access": [
+        {"system": "jira", "level": "read", "approver": "lead"},
+        {"system": "gitlab", "level": "edit", "approver": "lead"},
+        {"system": "confluence", "level": "read", "approver": "lead"},
+        {"system": "grafana", "level": "read", "approver": "devops"},
+        {"system": "kibana", "level": "read", "approver": "devops"}
+      ],
+      "goals": {
+        "steps": [
+          {"title": "Настроить локальное окружение Go", "tasks": [
+            {"title": "Установить Go 1.22", "when": "W1", "order": 1},
+            {"title": "Настроить GOPATH", "when": "W1", "order": 2},
+            {"title": "Запустить hello-world", "when": "W2", "order": 3}
+          ]},
+          {"title": "Разобраться в структуре backend-сервисов", "tasks": [
+            {"title": "Изучить архитектуру сервиса", "when": "W2", "order": 1},
+            {"title": "Разобраться с CI/CD", "when": "W3", "order": 2}
+          ]}
+        ]
+      },
+      "equator": "Презентация промежуточных результатов"
+    },
+    {
+      "id": "frontend",
+      "name": "Frontend",
+      "family": "Engineering",
+      "duration": "6 месяцев",
+      "stack": ["React", "TypeScript", "Redux", "Webpack"],
+      "access": [
+        {"system": "jira", "level": "read", "approver": "lead"},
+        {"system": "gitlab", "level": "edit", "approver": "lead"},
+        {"system": "confluence", "level": "read", "approver": "lead"},
+        {"system": "figma", "level": "read", "approver": "project_owner"},
+        {"system": "storybook", "level": "read", "approver": "project_owner"}
+      ],
+      "goals": {
+        "steps": [
+          {"title": "Разобраться в дизайн-системе Авито", "tasks": [
+            {"title": "Изучить Storybook", "when": "W1", "order": 1},
+            {"title": "Разобраться с компонентами", "when": "W2", "order": 2}
+          ]},
+          {"title": "Настроить локальное окружение React/TS", "tasks": [
+            {"title": "Установить Node.js 20", "when": "W1", "order": 1},
+            {"title": "Запустить dev-сервер", "when": "W1", "order": 2}
+          ]}
+        ]
+      },
+      "equator": "Презентация промежуточных результатов"
+    },
+    {
+      "id": "qa",
+      "name": "QA",
+      "family": "Engineering",
+      "duration": "6 месяцев",
+      "stack": ["Python", "Selenium", "Allure", "TestRail"],
+      "access": [
+        {"system": "jira", "level": "read", "approver": "lead"},
+        {"system": "testrail", "level": "edit", "approver": "lead"},
+        {"system": "confluence", "level": "read", "approver": "lead"},
+        {"system": "grafana", "level": "read", "approver": "devops"}
+      ],
+      "goals": {
+        "steps": [
+          {"title": "Изучить тест-план команды", "tasks": [
+            {"title": "Прочитать тест-план", "when": "W1", "order": 1},
+            {"title": "Разобраться в TestRail", "when": "W2", "order": 2}
+          ]},
+          {"title": "Разобраться в Allure-отчётах", "tasks": [
+            {"title": "Запустить тесты локально", "when": "W2", "order": 1},
+            {"title": "Сгенерировать отчёт", "when": "W3", "order": 2}
+          ]}
+        ]
+      },
+      "equator": "Презентация промежуточных результатов"
+    }
+  ]
+}

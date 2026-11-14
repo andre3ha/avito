@@ -1,0 +1,6 @@
+ai/
+frontend/
+.git
+*.md
+!README.md
+coverage/

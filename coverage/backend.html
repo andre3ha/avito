@@ -1,0 +1,2095 @@
+
+<!DOCTYPE html>
+<html>
+	<head>
+		<meta http-equiv="Content-Type" content="text/html; charset=utf-8">
+		<title>ai-buddy: Go Coverage Report</title>
+		<style>
+			body {
+				background: black;
+				color: rgb(80, 80, 80);
+			}
+			body, pre, #legend span {
+				font-family: Menlo, monospace;
+				font-weight: bold;
+			}
+			#topbar {
+				background: black;
+				position: fixed;
+				top: 0; left: 0; right: 0;
+				height: 42px;
+				border-bottom: 1px solid rgb(80, 80, 80);
+			}
+			#content {
+				margin-top: 50px;
+			}
+			#nav, #legend {
+				float: left;
+				margin-left: 10px;
+			}
+			#legend {
+				margin-top: 12px;
+			}
+			#nav {
+				margin-top: 10px;
+			}
+			#legend span {
+				margin: 0 5px;
+			}
+			.cov0 { color: rgb(192, 0, 0) }
+.cov1 { color: rgb(128, 128, 128) }
+.cov2 { color: rgb(116, 140, 131) }
+.cov3 { color: rgb(104, 152, 134) }
+.cov4 { color: rgb(92, 164, 137) }
+.cov5 { color: rgb(80, 176, 140) }
+.cov6 { color: rgb(68, 188, 143) }
+.cov7 { color: rgb(56, 200, 146) }
+.cov8 { color: rgb(44, 212, 149) }
+.cov9 { color: rgb(32, 224, 152) }
+.cov10 { color: rgb(20, 236, 155) }
+
+		</style>
+	</head>
+	<body>
+		<div id="topbar">
+			<div id="nav">
+				<select id="files">
+				
+				<option value="file0">ai-buddy/main.go (88.4%)</option>
+				
+				</select>
+			</div>
+			<div id="legend">
+				<span>not tracked</span>
+			
+				<span class="cov0">not covered</span>
+				<span class="cov8">covered</span>
+			
+			</div>
+		</div>
+		<div id="content">
+		
+		<pre class="file" id="file0" style="display: none">// AI-buddy — backend по ТЗ (Go + PostgreSQL).
+//
+// Все правки ТЗ учтены:
+//   - approver_role из avito_tracks.json сохраняется в заявке;
+//   - задачи: learning/organization/team — сам; остальное — через наставника;
+//   - audit_log пишется при переходах;
+//   - calendar по ролям (HR — только equator/graduation/feedback);
+//   - absence_requests и access_requests — раздельные;
+//   - getAbsence/getAccess исправлены (один запрос, без new(string));
+//   - listAbsences/listAccesses — SQL-фильтр по правам, без N+1;
+//   - migrate идемпотентная (проверка information_schema).
+package main
+
+import (
+        "context"
+        "encoding/json"
+        "errors"
+        "fmt"
+        "log"
+        "net/http"
+        "os"
+        "sort"
+        "strings"
+        "time"
+
+        "github.com/google/uuid"
+        "github.com/jackc/pgx/v5/pgxpool"
+)
+
+// ==================== МОДЕЛИ ====================
+
+type Role string
+
+const (
+        Intern Role = "intern"
+        Mentor Role = "mentor"
+        Lead   Role = "lead"
+        HRBP   Role = "hr_bp"
+)
+
+type User struct {
+        ID        string `json:"id"`
+        Name      string `json:"name"`
+        Role      Role   `json:"role"`
+        Team      string `json:"team"`
+        Track     string `json:"track"`
+        MentorID  string `json:"mentor_id,omitempty"`
+        LeadID    string `json:"lead_id,omitempty"`
+        HRBPID    string `json:"hr_bp_id,omitempty"`
+        StartDate string `json:"start_date,omitempty"`
+}
+
+type TrackAccess struct {
+        System   string `json:"system"`
+        Level    string `json:"level"`
+        Approver string `json:"approver"`
+}
+
+type TrackTask struct {
+        Title string `json:"title"`
+        When  string `json:"when"`
+        Order int    `json:"order"`
+}
+
+type TrackGoalStep struct {
+        Title string      `json:"title"`
+        Tasks []TrackTask `json:"tasks"`
+}
+
+type TrackGoals struct {
+        Steps []TrackGoalStep `json:"steps"`
+}
+
+type Track struct {
+        ID       string        `json:"id"`
+        Name     string        `json:"name"`
+        Family   string        `json:"family"`
+        Duration string        `json:"duration"`
+        Stack    []string      `json:"stack"`
+        Access   []TrackAccess `json:"access"`
+        Goals    TrackGoals    `json:"goals"`
+        Equator  string        `json:"equator"`
+}
+
+type TaskStatus string
+
+const (
+        TaskPending   TaskStatus = "pending"
+        TaskDoneByInt TaskStatus = "done_by_intern"
+        TaskConfirmed TaskStatus = "confirmed"
+        TaskReturned  TaskStatus = "returned"
+)
+
+type Task struct {
+        ID          string     `json:"id"`
+        UserID      string     `json:"user_id"`
+        InternID    string     `json:"intern_id,omitempty"`
+        Title       string     `json:"title"`
+        Subtasks    []string   `json:"subtasks"`
+        When        string     `json:"when"`
+        Order       int        `json:"order"`
+        Status      TaskStatus `json:"status"`
+        Category    string     `json:"category"`
+        AssignedBy  string     `json:"assigned_by,omitempty"`
+        ConfirmedBy string     `json:"confirmed_by,omitempty"`
+}
+
+type RequestType string
+
+const (
+        Absence RequestType = "absences"
+        Access  RequestType = "access-requests"
+)
+
+type Status string
+
+const (
+        Draft           Status = "draft"
+        Submitted       Status = "submitted"
+        MentorConfirmed Status = "mentor_confirmed"
+        Returned        Status = "returned"
+        Approved        Status = "approved"
+        Rejected        Status = "rejected"
+        Issued          Status = "issued"
+)
+
+type HistoryItem struct {
+        At      time.Time `json:"at"`
+        By      string    `json:"by"`
+        From    Status    `json:"from"`
+        To      Status    `json:"to"`
+        Comment string    `json:"comment,omitempty"`
+}
+
+type Request struct {
+        ID           string            `json:"id"`
+        Type         RequestType       `json:"type"`
+        UserID       string            `json:"user_id"`
+        Fields       map[string]string `json:"fields"`
+        Status       Status            `json:"status"`
+        MentorID     string            `json:"mentor_id,omitempty"`
+        ApproverID   string            `json:"approver_id,omitempty"`
+        ApproverRole string            `json:"approver_role"`
+        Ticket       string            `json:"ticket,omitempty"`
+        History      []HistoryItem     `json:"history"`
+}
+
+type Question struct {
+        ID       string    `json:"id"`
+        InternID string    `json:"intern_id"`
+        MentorID string    `json:"mentor_id"`
+        Text     string    `json:"text"`
+        Context  string    `json:"context,omitempty"`
+        Answer   string    `json:"answer,omitempty"`
+        Created  time.Time `json:"created_at"`
+        // AddToKB — наставник разрешил добавить ответ в базу знаний команды (RAG).
+        AddToKB    bool       `json:"add_to_kb"`
+        AnsweredAt *time.Time `json:"answered_at,omitempty"`
+}
+
+// KBAnswer — ответ наставника для базы знаний AI-buddy. Контекст вопроса
+// сюда не попадает: в нём могут быть личные подробности стажёра.
+type KBAnswer struct {
+        ID         string    `json:"id"`
+        Question   string    `json:"question"`
+        Answer     string    `json:"answer"`
+        Team       string    `json:"team"`
+        Track      string    `json:"track"`
+        MentorID   string    `json:"mentor_id"`
+        MentorName string    `json:"mentor_name"`
+        AnsweredAt time.Time `json:"answered_at"`
+}
+
+type Meeting struct {
+        ID            string `json:"id"`
+        Title         string `json:"title"`
+        Type          string `json:"type"`
+        OrganizerID   string `json:"organizer_id"`
+        ParticipantID string `json:"participant_id"`
+        StartsAt      string `json:"starts_at"`
+}
+
+type MeetingNote struct {
+        ID        string    `json:"id"`
+        MeetingID string    `json:"meeting_id"`
+        AuthorID  string    `json:"author_id"`
+        Content   string    `json:"content"`
+        Created   time.Time `json:"created_at"`
+}
+
+type Goal struct {
+        ID          string    `json:"id"`
+        InternID    string    `json:"intern_id"`
+        LeadID      string    `json:"lead_id"`
+        Title       string    `json:"title"`
+        Description string    `json:"description,omitempty"`
+        Deadline    string    `json:"deadline,omitempty"`
+        Status      string    `json:"status"`
+        Created     time.Time `json:"created_at"`
+}
+
+type Notification struct {
+        ID      string    `json:"id"`
+        UserID  string    `json:"user_id"`
+        Type    string    `json:"type"`
+        Text    string    `json:"text"`
+        Read    bool      `json:"read"`
+        Created time.Time `json:"created_at"`
+}
+
+type Event struct {
+        At     time.Time `json:"at"`
+        Type   string    `json:"type"`
+        UserID string    `json:"user_id"`
+        Text   string    `json:"text"`
+}
+
+type Stats struct {
+        UserID      string         `json:"user_id"`
+        TasksTotal  int            `json:"tasks_total"`
+        TasksDone   int            `json:"tasks_done"`
+        ProgressPct int            `json:"progress_pct"`
+        Requests    map[string]int `json:"requests"`
+        Questions   map[string]int `json:"questions"`
+}
+
+// ==================== ОШИБКИ ====================
+
+var (
+        ErrForbidden = errors.New("forbidden")
+        ErrNotFound  = errors.New("not_found")
+        ErrBadState  = errors.New("bad_state")
+        ErrBadInput  = errors.New("bad_input")
+)
+
+func canSeeIntern(actor, intern *User) bool <span class="cov8" title="1">{
+        switch actor.Role </span>{
+        case Intern:<span class="cov8" title="1">
+                return actor.ID == intern.ID</span>
+        case Mentor:<span class="cov8" title="1">
+                return intern.MentorID == actor.ID</span>
+        case Lead:<span class="cov8" title="1">
+                return intern.LeadID == actor.ID</span>
+        case HRBP:<span class="cov8" title="1">
+                return true</span>
+        }
+        <span class="cov0" title="0">return false</span>
+}
+
+var transitions = map[string]struct {
+        from     []Status
+        to       Status
+        role     Role
+        needText bool
+}{
+        "submit":  {[]Status{Draft, Returned}, Submitted, Intern, false},
+        "confirm": {[]Status{Submitted}, MentorConfirmed, Mentor, false},
+        "return":  {[]Status{Submitted}, Returned, Mentor, true},
+        "approve": {[]Status{MentorConfirmed}, Approved, Lead, false},
+        "reject":  {[]Status{MentorConfirmed}, Rejected, Lead, true},
+}
+
+// selfDoneCategories — строго по ТЗ: learning, organization, team.
+func selfDoneCategories(category string) bool <span class="cov8" title="1">{
+        return category == "learning" || category == "organization" || category == "team"
+}</span>
+
+type taskTransition struct {
+        from    []TaskStatus
+        to      TaskStatus
+        role    Role
+        actorIs string
+}
+
+func taskTransitionsFor(category, assignedBy string) map[string]taskTransition <span class="cov8" title="1">{
+        if selfDoneCategories(category) &amp;&amp; assignedBy == "" </span><span class="cov8" title="1">{
+                return map[string]taskTransition{
+                        "complete": {[]TaskStatus{TaskPending, TaskReturned}, TaskConfirmed, Intern, "intern"},
+                }
+        }</span>
+        <span class="cov8" title="1">return map[string]taskTransition{
+                "complete": {[]TaskStatus{TaskPending, TaskReturned}, TaskDoneByInt, Intern, "intern"},
+                "confirm":  {[]TaskStatus{TaskDoneByInt}, TaskConfirmed, Mentor, "mentor"},
+                "return":   {[]TaskStatus{TaskDoneByInt}, TaskReturned, Mentor, "mentor"},
+        }</span>
+}
+
+// ==================== STORE ====================
+
+type ChecklistTemplate struct {
+        ID       string   `json:"id"`
+        Role     string   `json:"role"`
+        Title    string   `json:"title"`
+        Subtasks []string `json:"subtasks"`
+        When     string   `json:"when"`
+        Order    int      `json:"order"`
+        Category string   `json:"category"`
+}
+
+type Store struct {
+        pool       *pgxpool.Pool
+        checklist  []ChecklistTemplate
+        tracks     map[string]Track
+        issueAfter time.Duration
+}
+
+func LoadChecklist(path string) ([]ChecklistTemplate, error) <span class="cov8" title="1">{
+        data, err := os.ReadFile(path)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var f struct {
+                Items []ChecklistTemplate `json:"items"`
+        }
+        if err := json.Unmarshal(data, &amp;f); err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">return f.Items, nil</span>
+}
+
+func LoadTracks(path string) (map[string]Track, error) <span class="cov8" title="1">{
+        data, err := os.ReadFile(path)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var f struct {
+                Tracks []Track `json:"tracks"`
+        }
+        if err := json.Unmarshal(data, &amp;f); err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">out := make(map[string]Track, len(f.Tracks))
+        for _, t := range f.Tracks </span><span class="cov8" title="1">{
+                out[t.ID] = t
+        }</span>
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+func NewStore(ctx context.Context, pool *pgxpool.Pool, checklistPath, tracksPath string) (*Store, error) <span class="cov8" title="1">{
+        cl, err := LoadChecklist(checklistPath)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("load checklist: %w", err)
+        }</span>
+        <span class="cov8" title="1">tr, err := LoadTracks(tracksPath)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, fmt.Errorf("load tracks: %w", err)
+        }</span>
+        <span class="cov8" title="1">s := &amp;Store{pool: pool, checklist: cl, tracks: tr, issueAfter: 5 * time.Second}
+
+        for _, t := range tr </span><span class="cov8" title="1">{
+                stackJSON, _ := json.Marshal(t.Stack)
+                accessJSON, _ := json.Marshal(t.Access)
+                goalsJSON, _ := json.Marshal(t.Goals)
+                _, _ = s.pool.Exec(ctx, `
+                        INSERT INTO tracks (id, name, family, duration, stack, access, goals, equator)
+                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)
+                        ON CONFLICT (id) DO NOTHING`,
+                        t.ID, t.Name, t.Family, t.Duration, stackJSON, accessJSON, goalsJSON, t.Equator)
+        }</span>
+
+        <span class="cov8" title="1">for _, tmpl := range cl </span><span class="cov8" title="1">{
+                subtasks, _ := json.Marshal(tmpl.Subtasks)
+                _, _ = s.pool.Exec(ctx, `
+                        INSERT INTO task_templates (id, role, title, subtasks, when_stage, "order", category)
+                        VALUES ($1,$2,$3,$4,$5,$6,$7)
+                        ON CONFLICT (id) DO NOTHING`,
+                        tmpl.ID, tmpl.Role, tmpl.Title, subtasks, tmpl.When, tmpl.Order, tmpl.Category)
+        }</span>
+
+        <span class="cov8" title="1">if err := s.seedTasks(ctx); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">return s, nil</span>
+}
+
+func (s *Store) seedTasks(ctx context.Context) error <span class="cov8" title="1">{
+        var count int
+        _ = s.pool.QueryRow(ctx, `SELECT count(*) FROM tasks`).Scan(&amp;count)
+        if count &gt; 0 </span><span class="cov0" title="0">{
+                return nil
+        }</span>
+        <span class="cov8" title="1">users, err := s.AllUsers(ctx)
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov8" title="1">for _, u := range users </span><span class="cov8" title="1">{
+                if u.Role != Intern </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+                <span class="cov8" title="1">for _, tmpl := range s.checklist </span><span class="cov8" title="1">{
+                        if tmpl.Role != "intern" </span><span class="cov8" title="1">{
+                                continue</span>
+                        }
+                        <span class="cov8" title="1">id := newID("task")
+                        subtasks, _ := json.Marshal(tmpl.Subtasks)
+                        _, err := s.pool.Exec(ctx, `
+                                INSERT INTO tasks (id, user_id, intern_id, title, subtasks, when_stage, "order", status, category)
+                                VALUES ($1,$2,$2,$3,$4,$5,$6,'pending',$7)`,
+                                id, u.ID, tmpl.Title, subtasks, tmpl.When, tmpl.Order, tmpl.Category)
+                        if err != nil </span><span class="cov0" title="0">{
+                                return fmt.Errorf("seed checklist task: %w", err)
+                        }</span>
+                }
+                <span class="cov8" title="1">if track, ok := s.tracks[u.Track]; ok </span><span class="cov8" title="1">{
+                        for _, step := range track.Goals.Steps </span><span class="cov8" title="1">{
+                                for _, t := range step.Tasks </span><span class="cov8" title="1">{
+                                        id := newID("task")
+                                        subtasks, _ := json.Marshal([]string{})
+                                        _, err := s.pool.Exec(ctx, `
+                                                INSERT INTO tasks (id, user_id, intern_id, title, subtasks, when_stage, "order", status, category)
+                                                VALUES ($1,$2,$2,$3,$4,$5,$6,'pending','learning')`,
+                                                id, u.ID, step.Title+": "+t.Title, subtasks, t.When, t.Order)
+                                        if err != nil </span><span class="cov0" title="0">{
+                                                return fmt.Errorf("seed track task: %w", err)
+                                        }</span>
+                                }
+                        }
+                }
+        }
+        <span class="cov8" title="1">for _, u := range users </span><span class="cov8" title="1">{
+                if u.Role != Mentor </span><span class="cov8" title="1">{
+                        continue</span>
+                }
+                <span class="cov8" title="1">trainees, _ := s.internsFor(ctx, u)
+                for _, intern := range trainees </span><span class="cov8" title="1">{
+                        for _, tmpl := range s.checklist </span><span class="cov8" title="1">{
+                                if tmpl.Role != "mentor" </span><span class="cov8" title="1">{
+                                        continue</span>
+                                }
+                                <span class="cov8" title="1">id := newID("task")
+                                subtasks, _ := json.Marshal(tmpl.Subtasks)
+                                _, err := s.pool.Exec(ctx, `
+                                        INSERT INTO tasks (id, user_id, intern_id, title, subtasks, when_stage, "order", status, category)
+                                        VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8)`,
+                                        id, u.ID, intern.ID, tmpl.Title, subtasks, tmpl.When, tmpl.Order, tmpl.Category)
+                                if err != nil </span><span class="cov0" title="0">{
+                                        return fmt.Errorf("seed mentor task: %w", err)
+                                }</span>
+                        }
+                }
+        }
+        <span class="cov8" title="1">return nil</span>
+}
+
+func newID(prefix string) string <span class="cov8" title="1">{
+        return fmt.Sprintf("%s-%s", prefix, uuid.NewString()[:8])
+}</span>
+
+// ==================== USERS ====================
+
+func (s *Store) GetUser(ctx context.Context, id string) (*User, error) <span class="cov8" title="1">{
+        var u User
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, name, role, team, track,
+                       COALESCE(mentor_id,''), COALESCE(lead_id,''), COALESCE(hr_bp_id,''),
+                       COALESCE(start_date::text,'')
+                FROM users WHERE id = $1`, id).
+                Scan(&amp;u.ID, &amp;u.Name, &amp;u.Role, &amp;u.Team, &amp;u.Track, &amp;u.MentorID, &amp;u.LeadID, &amp;u.HRBPID, &amp;u.StartDate)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">return &amp;u, nil</span>
+}
+
+func (s *Store) AllUsers(ctx context.Context) ([]*User, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT id, name, role, team, track,
+                       COALESCE(mentor_id,''), COALESCE(lead_id,''), COALESCE(hr_bp_id,''),
+                       COALESCE(start_date::text,'')
+                FROM users ORDER BY id`)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var out []*User
+        for rows.Next() </span><span class="cov8" title="1">{
+                var u User
+                if err := rows.Scan(&amp;u.ID, &amp;u.Name, &amp;u.Role, &amp;u.Team, &amp;u.Track, &amp;u.MentorID, &amp;u.LeadID, &amp;u.HRBPID, &amp;u.StartDate); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">out = append(out, &amp;u)</span>
+        }
+        <span class="cov8" title="1">return out, rows.Err()</span>
+}
+
+func (s *Store) internsFor(ctx context.Context, actor *User) ([]*User, error) <span class="cov8" title="1">{
+        users, err := s.AllUsers(ctx)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*User
+        for _, u := range users </span><span class="cov8" title="1">{
+                if u.Role == Intern &amp;&amp; canSeeIntern(actor, u) </span><span class="cov8" title="1">{
+                        out = append(out, u)
+                }</span>
+        }
+        <span class="cov8" title="1">sort.Slice(out, func(i, j int) bool </span><span class="cov8" title="1">{ return out[i].ID &lt; out[j].ID }</span>)
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+// ==================== TASKS ====================
+
+func (s *Store) getTask(ctx context.Context, id string) (*Task, error) <span class="cov8" title="1">{
+        var t Task
+        var raw []byte
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, user_id, COALESCE(intern_id,''), title, subtasks, when_stage, "order",
+                       status, category, COALESCE(assigned_by,''), COALESCE(confirmed_by,'')
+                FROM tasks WHERE id = $1`, id).
+                Scan(&amp;t.ID, &amp;t.UserID, &amp;t.InternID, &amp;t.Title, &amp;raw, &amp;t.When, &amp;t.Order,
+                        &amp;t.Status, &amp;t.Category, &amp;t.AssignedBy, &amp;t.ConfirmedBy)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">_ = json.Unmarshal(raw, &amp;t.Subtasks)
+        if t.Subtasks == nil </span><span class="cov0" title="0">{
+                t.Subtasks = []string{}
+        }</span>
+        <span class="cov8" title="1">return &amp;t, nil</span>
+}
+
+func (s *Store) tasksOf(ctx context.Context, userID string) ([]*Task, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `SELECT id FROM tasks WHERE user_id = $1 ORDER BY "order", id`, userID)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var ids []string
+        for rows.Next() </span><span class="cov8" title="1">{
+                var id string
+                if err := rows.Scan(&amp;id); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">ids = append(ids, id)</span>
+        }
+        <span class="cov8" title="1">if err := rows.Err(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*Task
+        for _, id := range ids </span><span class="cov8" title="1">{
+                t, err := s.getTask(ctx, id)
+                if err == nil </span><span class="cov8" title="1">{
+                        out = append(out, t)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+func (s *Store) taskAction(ctx context.Context, actor *User, taskID, action string) (*Task, error) <span class="cov8" title="1">{
+        t, err := s.getTask(ctx, taskID)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">tr, ok := taskTransitionsFor(t.Category, t.AssignedBy)[action]
+        if !ok </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if actor.Role != tr.role </span><span class="cov8" title="1">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if tr.actorIs == "intern" </span><span class="cov8" title="1">{
+                if t.UserID != actor.ID </span><span class="cov8" title="1">{
+                        return nil, ErrForbidden
+                }</span>
+        } else<span class="cov8" title="1"> {
+                intern, err := s.GetUser(ctx, t.InternID)
+                if err != nil || intern.MentorID != actor.ID </span><span class="cov0" title="0">{
+                        return nil, ErrForbidden
+                }</span>
+        }
+        <span class="cov8" title="1">allowed := false
+        for _, f := range tr.from </span><span class="cov8" title="1">{
+                if t.Status == f </span><span class="cov8" title="1">{
+                        allowed = true
+                }</span>
+        }
+        <span class="cov8" title="1">if !allowed </span><span class="cov8" title="1">{
+                return nil, ErrBadState
+        }</span>
+        <span class="cov8" title="1">confirmedBy := ""
+        if tr.to == TaskConfirmed </span><span class="cov8" title="1">{
+                confirmedBy = actor.ID
+        }</span>
+        // Пустая строка нарушает внешний ключ на users(id): пока шаг не подтверждён, пишем NULL.
+        <span class="cov8" title="1">if _, err := s.pool.Exec(ctx, `UPDATE tasks SET status = $1, confirmed_by = NULLIF($2, '') WHERE id = $3`,
+                string(tr.to), confirmedBy, taskID); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "task."+action, actor.ID, taskID)
+        s.audit(ctx, actor.ID, "task."+action, "task", taskID,
+                map[string]string{"status": string(t.Status)},
+                map[string]string{"status": string(tr.to)})
+        if tr.to == TaskConfirmed </span><span class="cov8" title="1">{
+                s.notify(ctx, t.UserID, "task.confirmed", "Задача выполнена: "+t.Title)
+        }</span>
+        <span class="cov8" title="1">return s.getTask(ctx, taskID)</span>
+}
+
+func (s *Store) AssignTask(ctx context.Context, actor *User, internID, title, when string) (*Task, error) <span class="cov8" title="1">{
+        intern, err := s.GetUser(ctx, internID)
+        if err != nil || intern.Role != Intern </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if actor.Role != Mentor || intern.MentorID != actor.ID </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if strings.TrimSpace(title) == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if when == "" </span><span class="cov0" title="0">{
+                when = "W1"
+        }</span>
+        <span class="cov8" title="1">id := newID("task")
+        subtasks, _ := json.Marshal([]string{})
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO tasks (id, user_id, intern_id, title, subtasks, when_stage, "order", status, category, assigned_by)
+                VALUES ($1,$2,$3,$4,$5,$6,9,'pending','learning',$7)`,
+                id, internID, internID, title, subtasks, when, actor.ID); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "task.assigned", internID, title)
+        s.audit(ctx, actor.ID, "task.assigned", "task", id, nil, map[string]string{"title": title})
+        s.notify(ctx, internID, "task.assigned", "Наставник назначил задачу: "+title)
+        return s.getTask(ctx, id)</span>
+}
+
+// ==================== REQUESTS ====================
+
+func validateAbsence(f map[string]string) error <span class="cov8" title="1">{
+        if f["kind"] == "" || f["date_from"] == "" || f["date_to"] == "" </span><span class="cov8" title="1">{
+                return ErrBadInput
+        }</span>
+        <span class="cov8" title="1">from, err1 := time.Parse("2006-01-02", f["date_from"])
+        to, err2 := time.Parse("2006-01-02", f["date_to"])
+        if err1 != nil || err2 != nil || to.Before(from) </span><span class="cov8" title="1">{
+                return ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if f["date_from"] &lt; time.Now().Format("2006-01-02") </span><span class="cov8" title="1">{
+                return ErrBadInput
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func (s *Store) CreateAbsenceDraft(ctx context.Context, actor *User, f map[string]string) (*Request, error) <span class="cov8" title="1">{
+        if actor.Role != Intern </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if err := validateAbsence(f); err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">id := newID("ABS")
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO absence_requests
+                        (id, user_id, kind, date_from, date_to, comment, status, mentor_id, approver_id, approver_role)
+                VALUES ($1,$2,$3,$4,$5,$6,'draft',$7,$8,'lead')`,
+                id, actor.ID, f["kind"], f["date_from"], f["date_to"], f["comment"], actor.MentorID, actor.LeadID); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.history(ctx, id, string(Absence), actor.ID, "", Draft, "")
+        s.logEvent(ctx, "request.created", actor.ID, id)
+        s.audit(ctx, actor.ID, "absence.created", "absence_request", id, nil, f)
+        return s.getAbsence(ctx, id)</span>
+}
+
+func (s *Store) CreateAccessDraft(ctx context.Context, actor *User, f map[string]string) (*Request, error) <span class="cov8" title="1">{
+        if actor.Role != Intern </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if f["system"] == "" || f["level"] == "" </span><span class="cov0" title="0">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if f["level"] != "read" &amp;&amp; f["level"] != "edit" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">track, ok := s.tracks[actor.Track]
+        if !ok </span><span class="cov0" title="0">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">found := false
+        approverRole := "lead"
+        for _, a := range track.Access </span><span class="cov8" title="1">{
+                if a.System == f["system"] &amp;&amp; a.Level == f["level"] </span><span class="cov8" title="1">{
+                        found = true
+                        approverRole = a.Approver
+                        break</span>
+                }
+        }
+        <span class="cov8" title="1">if !found </span><span class="cov0" title="0">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">id := newID("ACC")
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO access_requests
+                        (id, user_id, system, level, reason, status, mentor_id, approver_id, approver_role)
+                VALUES ($1,$2,$3,$4,$5,'draft',$6,$7,$8)`,
+                id, actor.ID, f["system"], f["level"], f["reason"], actor.MentorID, actor.LeadID, approverRole); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.history(ctx, id, string(Access), actor.ID, "", Draft, "")
+        s.logEvent(ctx, "request.created", actor.ID, id)
+        s.audit(ctx, actor.ID, "access.created", "access_request", id, nil, f)
+        return s.getAccess(ctx, id)</span>
+}
+
+// getAbsence — исправлено: один запрос, без new(string).
+func (s *Store) getAbsence(ctx context.Context, id string) (*Request, error) <span class="cov8" title="1">{
+        var r Request
+        var kind, comment, ticket, df, dt string
+        var mentorID, approverID, approverRole *string
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, user_id, kind, date_from::text, date_to::text,
+                       COALESCE(comment,''), status,
+                       mentor_id, approver_id, COALESCE(approver_role,'lead'), COALESCE(ticket,'')
+                FROM absence_requests WHERE id = $1`, id).
+                Scan(&amp;r.ID, &amp;r.UserID, &amp;kind, &amp;df, &amp;dt, &amp;comment, &amp;r.Status,
+                        &amp;mentorID, &amp;approverID, &amp;approverRole, &amp;ticket)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if mentorID != nil </span><span class="cov8" title="1">{
+                r.MentorID = *mentorID
+        }</span>
+        <span class="cov8" title="1">if approverID != nil </span><span class="cov8" title="1">{
+                r.ApproverID = *approverID
+        }</span>
+        <span class="cov8" title="1">if approverRole != nil </span><span class="cov8" title="1">{
+                r.ApproverRole = *approverRole
+        }</span> else<span class="cov0" title="0"> {
+                r.ApproverRole = "lead"
+        }</span>
+        <span class="cov8" title="1">r.Ticket = ticket
+        r.Type = Absence
+        r.Fields = map[string]string{"kind": kind, "date_from": df, "date_to": dt, "comment": comment}
+        r.History = s.loadHistory(ctx, id, string(Absence))
+        return &amp;r, nil</span>
+}
+
+// getAccess — исправлено: один запрос, без new(string).
+func (s *Store) getAccess(ctx context.Context, id string) (*Request, error) <span class="cov8" title="1">{
+        var r Request
+        var system, level, reason, ticket string
+        var mentorID, approverID, approverRole *string
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, user_id, system, level, COALESCE(reason,''), status,
+                       mentor_id, approver_id, COALESCE(approver_role,'lead'), COALESCE(ticket,'')
+                FROM access_requests WHERE id = $1`, id).
+                Scan(&amp;r.ID, &amp;r.UserID, &amp;system, &amp;level, &amp;reason, &amp;r.Status,
+                        &amp;mentorID, &amp;approverID, &amp;approverRole, &amp;ticket)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if mentorID != nil </span><span class="cov8" title="1">{
+                r.MentorID = *mentorID
+        }</span>
+        <span class="cov8" title="1">if approverID != nil </span><span class="cov8" title="1">{
+                r.ApproverID = *approverID
+        }</span>
+        <span class="cov8" title="1">if approverRole != nil </span><span class="cov8" title="1">{
+                r.ApproverRole = *approverRole
+        }</span> else<span class="cov0" title="0"> {
+                r.ApproverRole = "lead"
+        }</span>
+        <span class="cov8" title="1">r.Ticket = ticket
+        r.Type = Access
+        r.Fields = map[string]string{"system": system, "level": level, "reason": reason}
+        r.History = s.loadHistory(ctx, id, string(Access))
+        return &amp;r, nil</span>
+}
+
+func (s *Store) loadHistory(ctx context.Context, reqID, kind string) []HistoryItem <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT at, COALESCE(by_user,''), COALESCE(from_status::text,''), to_status, COALESCE(comment,'')
+                FROM request_history WHERE request_id = $1 AND request_kind = $2 ORDER BY at`, reqID, kind)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var out []HistoryItem
+        for rows.Next() </span><span class="cov8" title="1">{
+                var h HistoryItem
+                if err := rows.Scan(&amp;h.At, &amp;h.By, &amp;h.From, &amp;h.To, &amp;h.Comment); err != nil </span><span class="cov0" title="0">{
+                        return out
+                }</span>
+                <span class="cov8" title="1">out = append(out, h)</span>
+        }
+        <span class="cov8" title="1">return out</span>
+}
+
+func (s *Store) history(ctx context.Context, reqID, kind, by, from string, to Status, comment string) <span class="cov8" title="1">{
+        var fromPtr interface{}
+        if from != "" </span><span class="cov8" title="1">{
+                fromPtr = from
+        }</span>
+        <span class="cov8" title="1">_, _ = s.pool.Exec(ctx, `
+                INSERT INTO request_history (request_id, request_kind, by_user, from_status, to_status, comment)
+                VALUES ($1,$2,$3,$4,$5,$6)`, reqID, kind, by, fromPtr, string(to), comment)</span>
+}
+
+func (s *Store) Transition(ctx context.Context, actor *User, kind RequestType, reqID, action, comment string) (*Request, error) <span class="cov8" title="1">{
+        tr, ok := transitions[action]
+        if !ok </span><span class="cov0" title="0">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">var r *Request
+        var err error
+        if kind == Absence </span><span class="cov8" title="1">{
+                r, err = s.getAbsence(ctx, reqID)
+        }</span> else<span class="cov8" title="1"> {
+                r, err = s.getAccess(ctx, reqID)
+        }</span>
+        <span class="cov8" title="1">if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">owner, err := s.GetUser(ctx, r.UserID)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">if actor.Role != tr.role </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">switch actor.Role </span>{
+        case Intern:<span class="cov8" title="1">
+                if owner.ID != actor.ID </span><span class="cov0" title="0">{
+                        return nil, ErrForbidden
+                }</span>
+        case Mentor:<span class="cov8" title="1">
+                if owner.MentorID != actor.ID </span><span class="cov0" title="0">{
+                        return nil, ErrForbidden
+                }</span>
+        case Lead:<span class="cov8" title="1">
+                // В прототипе все approver'ы → руководитель.
+                if owner.LeadID != actor.ID </span><span class="cov0" title="0">{
+                        return nil, ErrForbidden
+                }</span>
+        }
+        <span class="cov8" title="1">allowed := false
+        for _, f := range tr.from </span><span class="cov8" title="1">{
+                if r.Status == f </span><span class="cov8" title="1">{
+                        allowed = true
+                }</span>
+        }
+        <span class="cov8" title="1">if !allowed </span><span class="cov8" title="1">{
+                return nil, ErrBadState
+        }</span>
+        <span class="cov8" title="1">if tr.needText &amp;&amp; strings.TrimSpace(comment) == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">table := "absence_requests"
+        if kind == Access </span><span class="cov8" title="1">{
+                table = "access_requests"
+        }</span>
+        <span class="cov8" title="1">if _, err := s.pool.Exec(ctx, `UPDATE `+table+` SET status = $1 WHERE id = $2`, string(tr.to), reqID); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.history(ctx, reqID, string(kind), actor.ID, string(r.Status), tr.to, comment)
+        s.logEvent(ctx, "request."+action, owner.ID, reqID)
+        s.audit(ctx, actor.ID, "request."+action, string(kind), reqID,
+                map[string]string{"status": string(r.Status)},
+                map[string]string{"status": string(tr.to)})
+        s.notifyNextActor(ctx, r, tr.to, owner)
+        if tr.to == Approved </span><span class="cov8" title="1">{
+                s.scheduleIssue(ctx, kind, reqID)
+        }</span>
+        <span class="cov8" title="1">if kind == Absence </span><span class="cov8" title="1">{
+                return s.getAbsence(ctx, reqID)
+        }</span>
+        <span class="cov8" title="1">return s.getAccess(ctx, reqID)</span>
+}
+
+func (s *Store) scheduleIssue(ctx context.Context, kind RequestType, id string) <span class="cov8" title="1">{
+        delay := s.issueAfter
+        go func() </span><span class="cov8" title="1">{
+                time.Sleep(delay)
+                c, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+                defer cancel()
+                table := "absence_requests"
+                prefix := "ABS"
+                if kind == Access </span><span class="cov0" title="0">{
+                        table = "access_requests"
+                        prefix = "ACC"
+                }</span>
+                <span class="cov8" title="1">var n int
+                _ = s.pool.QueryRow(c, `SELECT count(*) FROM `+table+` WHERE ticket LIKE $1`, prefix+"-%").Scan(&amp;n)
+                ticket := fmt.Sprintf("%s-%03d", prefix, n+1)
+                if _, err := s.pool.Exec(c, `
+                        UPDATE `+table+` SET status = 'issued', ticket = $1
+                        WHERE id = $2 AND status = 'approved'`, ticket, id); err != nil </span><span class="cov0" title="0">{
+                        return
+                }</span>
+                <span class="cov8" title="1">s.history(c, id, string(kind), "system", "approved", Issued, "")
+                var userID string
+                _ = s.pool.QueryRow(c, `SELECT user_id FROM `+table+` WHERE id = $1`, id).Scan(&amp;userID)
+                if userID != "" </span><span class="cov8" title="1">{
+                        s.notify(c, userID, "request.issued", "Заявка "+id+" оформлена, тикет "+ticket)
+                }</span>
+                <span class="cov8" title="1">s.logEvent(c, "request.issued", userID, id)</span>
+        }()
+}
+
+// listAbsences — исправлено: SQL-фильтр по правам, без N+1.
+func (s *Store) listAbsences(ctx context.Context, actor *User) ([]*Request, error) <span class="cov8" title="1">{
+        var where string
+        var args []interface{}
+        switch actor.Role </span>{
+        case Intern:<span class="cov8" title="1">
+                where = "a.user_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case Mentor:<span class="cov8" title="1">
+                where = "u.mentor_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case Lead:<span class="cov8" title="1">
+                where = "u.lead_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case HRBP:<span class="cov8" title="1">
+                where = "TRUE"</span>
+        }
+        <span class="cov8" title="1">rows, err := s.pool.Query(ctx, `
+                SELECT a.id FROM absence_requests a
+                JOIN users u ON u.id = a.user_id
+                WHERE `+where+`
+                ORDER BY a.created_at DESC`, args...)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var ids []string
+        for rows.Next() </span><span class="cov8" title="1">{
+                var id string
+                if err := rows.Scan(&amp;id); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">ids = append(ids, id)</span>
+        }
+        <span class="cov8" title="1">if err := rows.Err(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*Request
+        for _, id := range ids </span><span class="cov8" title="1">{
+                r, err := s.getAbsence(ctx, id)
+                if err == nil </span><span class="cov8" title="1">{
+                        out = append(out, r)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+// listAccesses — исправлено: SQL-фильтр по правам, без N+1.
+func (s *Store) listAccesses(ctx context.Context, actor *User) ([]*Request, error) <span class="cov8" title="1">{
+        var where string
+        var args []interface{}
+        switch actor.Role </span>{
+        case Intern:<span class="cov8" title="1">
+                where = "a.user_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case Mentor:<span class="cov8" title="1">
+                where = "u.mentor_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case Lead:<span class="cov8" title="1">
+                where = "u.lead_id = $1"
+                args = []interface{}{actor.ID}</span>
+        case HRBP:<span class="cov8" title="1">
+                where = "TRUE"</span>
+        }
+        <span class="cov8" title="1">rows, err := s.pool.Query(ctx, `
+                SELECT a.id FROM access_requests a
+                JOIN users u ON u.id = a.user_id
+                WHERE `+where+`
+                ORDER BY a.created_at DESC`, args...)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var ids []string
+        for rows.Next() </span><span class="cov0" title="0">{
+                var id string
+                if err := rows.Scan(&amp;id); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov0" title="0">ids = append(ids, id)</span>
+        }
+        <span class="cov8" title="1">if err := rows.Err(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*Request
+        for _, id := range ids </span><span class="cov0" title="0">{
+                r, err := s.getAccess(ctx, id)
+                if err == nil </span><span class="cov0" title="0">{
+                        out = append(out, r)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+func (s *Store) allRequests(ctx context.Context, actor *User) ([]*Request, error) <span class="cov8" title="1">{
+        a, err := s.listAbsences(ctx, actor)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">b, err := s.listAccesses(ctx, actor)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">return append(a, b...), nil</span>
+}
+
+// ==================== QUESTIONS ====================
+
+func (s *Store) AskMentor(ctx context.Context, actor *User, text, ctxStr string) (*Question, error) <span class="cov8" title="1">{
+        if actor.Role != Intern </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if strings.TrimSpace(text) == "" || actor.MentorID == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">id := newID("Q")
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO questions (id, intern_id, mentor_id, text, context)
+                VALUES ($1,$2,$3,$4,$5)`,
+                id, actor.ID, actor.MentorID, text, ctxStr); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "question.asked", actor.ID, id)
+        s.notify(ctx, actor.MentorID, "question.asked", "Новый вопрос от "+actor.Name)
+        return s.getQuestion(ctx, id)</span>
+}
+
+func (s *Store) getQuestion(ctx context.Context, id string) (*Question, error) <span class="cov8" title="1">{
+        var q Question
+        var context, answer *string
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, intern_id, mentor_id, text, context, answer, created_at, add_to_kb, answered_at
+                FROM questions WHERE id = $1`, id).
+                Scan(&amp;q.ID, &amp;q.InternID, &amp;q.MentorID, &amp;q.Text, &amp;context, &amp;answer, &amp;q.Created, &amp;q.AddToKB, &amp;q.AnsweredAt)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if context != nil </span><span class="cov8" title="1">{
+                q.Context = *context
+        }</span>
+        <span class="cov8" title="1">if answer != nil </span><span class="cov8" title="1">{
+                q.Answer = *answer
+        }</span>
+        <span class="cov8" title="1">return &amp;q, nil</span>
+}
+
+func (s *Store) Answer(ctx context.Context, actor *User, qID, answer string, addToKB bool) (*Question, error) <span class="cov8" title="1">{
+        q, err := s.getQuestion(ctx, qID)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">if actor.Role != Mentor || q.MentorID != actor.ID </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if strings.TrimSpace(answer) == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if _, err := s.pool.Exec(ctx, `
+                UPDATE questions SET answer = $1, add_to_kb = $2, answered_at = now() WHERE id = $3`,
+                answer, addToKB, qID); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "question.answered", q.InternID, qID)
+        if addToKB </span><span class="cov8" title="1">{
+                s.logEvent(ctx, "question.added_to_kb", q.InternID, qID)
+        }</span>
+        <span class="cov8" title="1">s.notify(ctx, q.InternID, "question.answered", "Наставник ответил на ваш вопрос")
+        return s.getQuestion(ctx, qID)</span>
+}
+
+// KBAnswers — ответы наставников, отмеченные «в базу знаний», в пределах команды
+// пользователя (HR BP видит все команды). Агент индексирует их в RAG от имени
+// пользователя, поэтому права по-прежнему проверяет только бэкенд.
+func (s *Store) KBAnswers(ctx context.Context, actor *User) ([]*KBAnswer, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT q.id, q.text, q.answer, i.team, i.track, q.mentor_id, m.name,
+                       COALESCE(q.answered_at, q.created_at)
+                FROM questions q
+                JOIN users i ON i.id = q.intern_id
+                JOIN users m ON m.id = q.mentor_id
+                WHERE q.add_to_kb AND COALESCE(q.answer, '') &lt;&gt; ''
+                  AND ($1 = 'hr_bp' OR i.team = $2)
+                ORDER BY q.answered_at DESC NULLS LAST`, string(actor.Role), actor.Team)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        out := []*KBAnswer{}
+        for rows.Next() </span><span class="cov8" title="1">{
+                var k KBAnswer
+                if err := rows.Scan(&amp;k.ID, &amp;k.Question, &amp;k.Answer, &amp;k.Team, &amp;k.Track, &amp;k.MentorID, &amp;k.MentorName, &amp;k.AnsweredAt); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">out = append(out, &amp;k)</span>
+        }
+        <span class="cov8" title="1">return out, rows.Err()</span>
+}
+
+func (s *Store) questionsFor(ctx context.Context, actor *User) ([]*Question, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT id FROM questions WHERE
+                        ($1 = 'intern' AND intern_id = $2) OR
+                        ($1 = 'mentor' AND mentor_id = $2) OR
+                        $1 IN ('lead','hr_bp')
+                ORDER BY created_at DESC`, string(actor.Role), actor.ID)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var ids []string
+        for rows.Next() </span><span class="cov8" title="1">{
+                var id string
+                if err := rows.Scan(&amp;id); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">ids = append(ids, id)</span>
+        }
+        <span class="cov8" title="1">if err := rows.Err(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*Question
+        for _, id := range ids </span><span class="cov8" title="1">{
+                q, err := s.getQuestion(ctx, id)
+                if err == nil </span><span class="cov8" title="1">{
+                        out = append(out, q)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+// ==================== MEETINGS ====================
+
+func (s *Store) CreateMeeting(ctx context.Context, actor *User, m Meeting) (*Meeting, error) <span class="cov8" title="1">{
+        p, err := s.GetUser(ctx, m.ParticipantID)
+        if err != nil || p.Role != Intern </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if actor.Role == Intern || !canSeeIntern(actor, p) </span><span class="cov8" title="1">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if actor.Role == HRBP &amp;&amp; m.Type != "equator" &amp;&amp; m.Type != "graduation" &amp;&amp; m.Type != "feedback" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if m.Title == "" || m.StartsAt == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if _, err := time.Parse(time.RFC3339, m.StartsAt); err != nil </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">m.ID = newID("MEET")
+        m.OrganizerID = actor.ID
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO meetings (id, title, type, organizer_id, participant_id, starts_at)
+                VALUES ($1,$2,$3,$4,$5,$6)`,
+                m.ID, m.Title, m.Type, m.OrganizerID, m.ParticipantID, m.StartsAt); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "meeting.created", p.ID, m.Title)
+        s.notify(ctx, p.ID, "meeting.created", "Назначена встреча: "+m.Title)
+        return &amp;m, nil</span>
+}
+
+func (s *Store) meetingsFor(ctx context.Context, actor *User) ([]*Meeting, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT id, title, type, organizer_id, participant_id, starts_at::text
+                FROM meetings ORDER BY starts_at DESC`)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var out []*Meeting
+        for rows.Next() </span><span class="cov8" title="1">{
+                var m Meeting
+                if err := rows.Scan(&amp;m.ID, &amp;m.Title, &amp;m.Type, &amp;m.OrganizerID, &amp;m.ParticipantID, &amp;m.StartsAt); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">p, _ := s.GetUser(ctx, m.ParticipantID)
+                if m.OrganizerID == actor.ID || (p != nil &amp;&amp; canSeeIntern(actor, p)) </span><span class="cov8" title="1">{
+                        if actor.Role == HRBP &amp;&amp; m.Type != "equator" &amp;&amp; m.Type != "graduation" &amp;&amp; m.Type != "feedback" </span><span class="cov8" title="1">{
+                                continue</span>
+                        }
+                        <span class="cov8" title="1">out = append(out, &amp;m)</span>
+                }
+        }
+        <span class="cov8" title="1">return out, rows.Err()</span>
+}
+
+func (s *Store) AddMeetingNote(ctx context.Context, actor *User, meetingID, content string) (*MeetingNote, error) <span class="cov8" title="1">{
+        if actor.Role != Mentor </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if strings.TrimSpace(content) == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">var participantID string
+        if err := s.pool.QueryRow(ctx, `SELECT participant_id FROM meetings WHERE id = $1`, meetingID).Scan(&amp;participantID); err != nil </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">intern, err := s.GetUser(ctx, participantID)
+        if err != nil || intern.MentorID != actor.ID </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">n := &amp;MeetingNote{ID: newID("NOTE"), MeetingID: meetingID, AuthorID: actor.ID, Content: content}
+        if _, err := s.pool.Exec(ctx, `
+                INSERT INTO meeting_notes (id, meeting_id, author_id, content)
+                VALUES ($1,$2,$3,$4)`, n.ID, n.MeetingID, n.AuthorID, n.Content); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">_ = s.pool.QueryRow(ctx, `SELECT created_at FROM meeting_notes WHERE id = $1`, n.ID).Scan(&amp;n.Created)
+        return n, nil</span>
+}
+
+// ==================== GOALS ====================
+
+func (s *Store) CreateGoal(ctx context.Context, actor *User, g Goal) (*Goal, error) <span class="cov8" title="1">{
+        if actor.Role != Lead </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">intern, err := s.GetUser(ctx, g.InternID)
+        if err != nil || intern.Role != Intern </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if intern.LeadID != actor.ID </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if strings.TrimSpace(g.Title) == "" </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if g.Status == "" </span><span class="cov8" title="1">{
+                g.Status = "on_track"
+        }</span>
+        <span class="cov8" title="1">g.ID = newID("GOAL")
+        g.LeadID = actor.ID
+        var deadline *string
+        if g.Deadline != "" </span><span class="cov8" title="1">{
+                deadline = &amp;g.Deadline
+        }</span>
+        <span class="cov8" title="1">if _, err := s.pool.Exec(ctx, `
+                INSERT INTO goals (id, intern_id, lead_id, title, description, deadline, status)
+                VALUES ($1,$2,$3,$4,$5,$6,$7)`,
+                g.ID, g.InternID, g.LeadID, g.Title, g.Description, deadline, g.Status); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, "goal.created", g.InternID, g.Title)
+        s.notify(ctx, g.InternID, "goal.created", "Руководитель поставил цель: "+g.Title)
+        return s.getGoal(ctx, g.ID)</span>
+}
+
+func (s *Store) getGoal(ctx context.Context, id string) (*Goal, error) <span class="cov8" title="1">{
+        var g Goal
+        var desc, deadline *string
+        err := s.pool.QueryRow(ctx, `
+                SELECT id, intern_id, lead_id, title, description, deadline::text, status, created_at
+                FROM goals WHERE id = $1`, id).
+                Scan(&amp;g.ID, &amp;g.InternID, &amp;g.LeadID, &amp;g.Title, &amp;desc, &amp;deadline, &amp;g.Status, &amp;g.Created)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">if desc != nil </span><span class="cov8" title="1">{
+                g.Description = *desc
+        }</span>
+        <span class="cov8" title="1">if deadline != nil </span><span class="cov8" title="1">{
+                g.Deadline = *deadline
+        }</span>
+        <span class="cov8" title="1">return &amp;g, nil</span>
+}
+
+func (s *Store) UpdateGoal(ctx context.Context, actor *User, id string, g Goal) (*Goal, error) <span class="cov8" title="1">{
+        existing, err := s.getGoal(ctx, id)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">if actor.Role != Lead || existing.LeadID != actor.ID </span><span class="cov0" title="0">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">if g.Title == "" </span><span class="cov8" title="1">{
+                g.Title = existing.Title
+        }</span>
+        <span class="cov8" title="1">if g.Status == "" </span><span class="cov0" title="0">{
+                g.Status = existing.Status
+        }</span>
+        <span class="cov8" title="1">var deadline *string
+        if g.Deadline != "" </span><span class="cov0" title="0">{
+                deadline = &amp;g.Deadline
+        }</span>
+        <span class="cov8" title="1">if _, err := s.pool.Exec(ctx, `
+                UPDATE goals SET title=$1, description=$2, deadline=$3, status=$4 WHERE id=$5`,
+                g.Title, g.Description, deadline, g.Status, id); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">return s.getGoal(ctx, id)</span>
+}
+
+func (s *Store) goalsFor(ctx context.Context, actor *User) ([]*Goal, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `SELECT id FROM goals ORDER BY created_at DESC`)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var ids []string
+        for rows.Next() </span><span class="cov8" title="1">{
+                var id string
+                if err := rows.Scan(&amp;id); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">ids = append(ids, id)</span>
+        }
+        <span class="cov8" title="1">if err := rows.Err(); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">var out []*Goal
+        for _, id := range ids </span><span class="cov8" title="1">{
+                g, err := s.getGoal(ctx, id)
+                if err != nil </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+                <span class="cov8" title="1">intern, err := s.GetUser(ctx, g.InternID)
+                if err != nil </span><span class="cov0" title="0">{
+                        continue</span>
+                }
+                <span class="cov8" title="1">ok := false
+                switch actor.Role </span>{
+                case Lead:<span class="cov0" title="0">
+                        ok = g.LeadID == actor.ID</span>
+                case Intern:<span class="cov8" title="1">
+                        ok = g.InternID == actor.ID</span>
+                case Mentor:<span class="cov8" title="1">
+                        ok = intern.MentorID == actor.ID</span>
+                case HRBP:<span class="cov8" title="1">
+                        ok = true</span>
+                }
+                <span class="cov8" title="1">if ok </span><span class="cov8" title="1">{
+                        out = append(out, g)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+// ==================== STATS ====================
+
+func (s *Store) statsFor(ctx context.Context, userID string) (*Stats, error) <span class="cov8" title="1">{
+        user, err := s.GetUser(ctx, userID)
+        if err != nil || user.Role != Intern </span><span class="cov0" title="0">{
+                return nil, ErrNotFound
+        }</span>
+        <span class="cov8" title="1">tasks, _ := s.tasksOf(ctx, userID)
+        done := 0
+        for _, t := range tasks </span><span class="cov8" title="1">{
+                if t.Status == TaskConfirmed </span><span class="cov8" title="1">{
+                        done++
+                }</span>
+        }
+        <span class="cov8" title="1">pct := 0
+        if len(tasks) &gt; 0 </span><span class="cov8" title="1">{
+                pct = done * 100 / len(tasks)
+        }</span>
+        <span class="cov8" title="1">reqs := map[string]int{}
+        rows, _ := s.pool.Query(ctx, `
+                SELECT 'absences' AS kind, status::text, count(*) FROM absence_requests WHERE user_id=$1 GROUP BY status
+                UNION ALL
+                SELECT 'access-requests'::text, status::text, count(*) FROM access_requests WHERE user_id=$1 GROUP BY status`, userID)
+        if rows != nil </span><span class="cov8" title="1">{
+                for rows.Next() </span><span class="cov8" title="1">{
+                        var k, st string
+                        var n int
+                        if err := rows.Scan(&amp;k, &amp;st, &amp;n); err == nil </span><span class="cov8" title="1">{
+                                reqs[k+"/"+st] += n
+                        }</span>
+                }
+                <span class="cov8" title="1">rows.Close()</span>
+        }
+        <span class="cov8" title="1">qs := map[string]int{}
+        var qTotal, qAnswered int
+        _ = s.pool.QueryRow(ctx, `
+                SELECT count(*), count(*) FILTER (WHERE answer IS NOT NULL)
+                FROM questions WHERE intern_id=$1`, userID).Scan(&amp;qTotal, &amp;qAnswered)
+        qs["asked"] = qTotal
+        qs["answered"] = qAnswered
+        return &amp;Stats{
+                UserID: userID, TasksTotal: len(tasks), TasksDone: done,
+                ProgressPct: pct, Requests: reqs, Questions: qs,
+        }, nil</span>
+}
+
+// ==================== NOTIFICATIONS / EVENTS / AUDIT ====================
+
+func (s *Store) notify(ctx context.Context, userID, typ, text string) <span class="cov8" title="1">{
+        if userID == "" </span><span class="cov0" title="0">{
+                return
+        }</span>
+        <span class="cov8" title="1">id := newID("N")
+        _, _ = s.pool.Exec(ctx, `INSERT INTO notifications (id, user_id, type, text) VALUES ($1,$2,$3,$4)`,
+                id, userID, typ, text)</span>
+}
+
+func (s *Store) notifyNextActor(ctx context.Context, r *Request, newStatus Status, owner *User) <span class="cov8" title="1">{
+        switch newStatus </span>{
+        case Submitted:<span class="cov8" title="1">
+                s.notify(ctx, owner.MentorID, "request.submitted", "Заявка "+r.ID+" ждёт подтверждения")</span>
+        case MentorConfirmed:<span class="cov8" title="1">
+                s.notify(ctx, owner.LeadID, "request.confirmed", "Заявка "+r.ID+" ждёт согласования")</span>
+        case Returned:<span class="cov8" title="1">
+                s.notify(ctx, owner.ID, "request.returned", "Заявка "+r.ID+" возвращена")</span>
+        case Approved:<span class="cov8" title="1">
+                s.notify(ctx, owner.ID, "request.approved", "Заявка "+r.ID+" согласована")</span>
+        case Rejected:<span class="cov8" title="1">
+                s.notify(ctx, owner.ID, "request.rejected", "Заявка "+r.ID+" отклонена")</span>
+        }
+}
+
+// AI-уведомления, которые кладёт ИИ-крон: утренний дайджест, напоминание о просрочке,
+// повестка к 1:1. Крон действует от имени пользователя (X-User-ID), поэтому записать
+// уведомление можно только себе. OncePerDay защищает от дублей при повторном запуске крона.
+var aiNotificationTypes = map[string]bool{"ai.digest": true, "ai.overdue": true, "ai.agenda": true}
+
+func (s *Store) AddAINotification(ctx context.Context, actor *User, typ, text string, oncePerDay bool) (map[string]any, error) <span class="cov8" title="1">{
+        text = strings.TrimSpace(text)
+        if !aiNotificationTypes[typ] || text == "" || len([]rune(text)) &gt; 6000 </span><span class="cov8" title="1">{
+                return nil, ErrBadInput
+        }</span>
+        <span class="cov8" title="1">if oncePerDay </span><span class="cov8" title="1">{
+                var exists bool
+                if err := s.pool.QueryRow(ctx, `
+                        SELECT EXISTS (SELECT 1 FROM notifications
+                        WHERE user_id = $1 AND type = $2 AND created_at &gt;= date_trunc('day', now()))`,
+                        actor.ID, typ).Scan(&amp;exists); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">if exists </span><span class="cov8" title="1">{
+                        return map[string]any{"created": false}, nil
+                }</span>
+        }
+        <span class="cov8" title="1">id := newID("N")
+        if _, err := s.pool.Exec(ctx, `INSERT INTO notifications (id, user_id, type, text) VALUES ($1,$2,$3,$4)`,
+                id, actor.ID, typ, text); err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">s.logEvent(ctx, typ+".sent", actor.ID, "")
+        return map[string]any{"created": true, "id": id}, nil</span>
+}
+
+func (s *Store) notificationsFor(ctx context.Context, userID string) ([]*Notification, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT id, user_id, type, text, read, created_at
+                FROM notifications WHERE user_id = $1 ORDER BY created_at DESC LIMIT 100`, userID)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var out []*Notification
+        for rows.Next() </span><span class="cov8" title="1">{
+                var n Notification
+                if err := rows.Scan(&amp;n.ID, &amp;n.UserID, &amp;n.Type, &amp;n.Text, &amp;n.Read, &amp;n.Created); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">out = append(out, &amp;n)</span>
+        }
+        <span class="cov8" title="1">return out, rows.Err()</span>
+}
+
+func (s *Store) MarkNotificationRead(ctx context.Context, userID, notifID string) error <span class="cov8" title="1">{
+        tag, err := s.pool.Exec(ctx, `UPDATE notifications SET read = TRUE WHERE id = $1 AND user_id = $2`, notifID, userID)
+        if err != nil </span><span class="cov0" title="0">{
+                return err
+        }</span>
+        <span class="cov8" title="1">if tag.RowsAffected() == 0 </span><span class="cov8" title="1">{
+                return ErrNotFound
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func (s *Store) logEvent(ctx context.Context, typ, userID, text string) <span class="cov8" title="1">{
+        _, _ = s.pool.Exec(ctx, `INSERT INTO events (type, user_id, text) VALUES ($1,$2,$3)`, typ, userID, text)
+}</span>
+
+func (s *Store) audit(ctx context.Context, actorID, action, entityType, entityID string, oldVal, newVal any) <span class="cov8" title="1">{
+        o, _ := json.Marshal(oldVal)
+        n, _ := json.Marshal(newVal)
+        _, _ = s.pool.Exec(ctx, `
+                INSERT INTO audit_log (actor_id, action, entity_type, entity_id, old_value, new_value)
+                VALUES ($1,$2,$3,$4,$5,$6)`, actorID, action, entityType, entityID, o, n)
+}</span>
+
+func (s *Store) eventsFor(ctx context.Context, actor *User) ([]*Event, error) <span class="cov8" title="1">{
+        rows, err := s.pool.Query(ctx, `
+                SELECT at, type, COALESCE(user_id,''), COALESCE(text,'')
+                FROM events ORDER BY at DESC LIMIT 200`)
+        if err != nil </span><span class="cov0" title="0">{
+                return nil, err
+        }</span>
+        <span class="cov8" title="1">defer rows.Close()
+        var out []*Event
+        for rows.Next() </span><span class="cov8" title="1">{
+                var e Event
+                if err := rows.Scan(&amp;e.At, &amp;e.Type, &amp;e.UserID, &amp;e.Text); err != nil </span><span class="cov0" title="0">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">if e.UserID == "" </span><span class="cov0" title="0">{
+                        out = append(out, &amp;e)
+                        continue</span>
+                }
+                <span class="cov8" title="1">u, err := s.GetUser(ctx, e.UserID)
+                if err == nil &amp;&amp; canSeeIntern(actor, u) </span><span class="cov8" title="1">{
+                        out = append(out, &amp;e)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, rows.Err()</span>
+}
+
+// ==================== API ====================
+
+type API struct{ s *Store }
+
+func writeJSON(w http.ResponseWriter, code int, v any) <span class="cov8" title="1">{
+        w.Header().Set("Content-Type", "application/json; charset=utf-8")
+        w.WriteHeader(code)
+        _ = json.NewEncoder(w).Encode(v)
+}</span>
+
+func writeErr(w http.ResponseWriter, err error) <span class="cov8" title="1">{
+        code, msg := http.StatusInternalServerError, "внутренняя ошибка"
+        switch </span>{
+        case errors.Is(err, ErrForbidden):<span class="cov8" title="1">
+                code, msg = http.StatusForbidden, "нет прав"</span>
+        case errors.Is(err, ErrNotFound):<span class="cov8" title="1">
+                code, msg = http.StatusNotFound, "не найдено"</span>
+        case errors.Is(err, ErrBadState):<span class="cov8" title="1">
+                code, msg = http.StatusConflict, "недоступно в текущем статусе"</span>
+        case errors.Is(err, ErrBadInput):<span class="cov8" title="1">
+                code, msg = http.StatusBadRequest, "некорректные данные"</span>
+        }
+        <span class="cov8" title="1">writeJSON(w, code, map[string]string{"error": err.Error(), "message": msg})</span>
+}
+
+func (a *API) user(ctx context.Context, r *http.Request) (*User, error) <span class="cov8" title="1">{
+        id := r.Header.Get("X-User-ID")
+        if id == "" </span><span class="cov8" title="1">{
+                return nil, ErrForbidden
+        }</span>
+        <span class="cov8" title="1">return a.s.GetUser(ctx, id)</span>
+}
+
+func (a *API) handle(fn func(u *User, r *http.Request) (any, error)) http.HandlerFunc <span class="cov8" title="1">{
+        return func(w http.ResponseWriter, r *http.Request) </span><span class="cov8" title="1">{
+                u, err := a.user(r.Context(), r)
+                if err != nil </span><span class="cov8" title="1">{
+                        writeJSON(w, http.StatusUnauthorized, map[string]string{"error": "unauthorized", "message": "нужен X-User-ID"})
+                        return
+                }</span>
+                <span class="cov8" title="1">res, err := fn(u, r)
+                if err != nil </span><span class="cov8" title="1">{
+                        writeErr(w, err)
+                        return
+                }</span>
+                <span class="cov8" title="1">writeJSON(w, http.StatusOK, res)</span>
+        }
+}
+
+func (a *API) handleByRole(role Role, fn func(u *User, r *http.Request) (any, error)) http.HandlerFunc <span class="cov8" title="1">{
+        return a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                if u.Role != role </span><span class="cov8" title="1">{
+                        return nil, ErrForbidden
+                }</span>
+                <span class="cov8" title="1">return fn(u, r)</span>
+        })
+}
+
+func decode(r *http.Request, v any) error <span class="cov8" title="1">{
+        if err := json.NewDecoder(r.Body).Decode(v); err != nil </span><span class="cov8" title="1">{
+                return ErrBadInput
+        }</span>
+        <span class="cov8" title="1">return nil</span>
+}
+
+func (a *API) Routes() http.Handler <span class="cov8" title="1">{
+        s := a.s
+        mux := http.NewServeMux()
+
+        mux.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) </span><span class="cov8" title="1">{
+                writeJSON(w, 200, map[string]string{"status": "ok"})
+        }</span>)
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/me", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{ return u, nil }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/notifications", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.notificationsFor(r.Context(), u.ID)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/notifications/{id}/read", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                if err := s.MarkNotificationRead(r.Context(), u.ID, r.PathValue("id")); err != nil </span><span class="cov8" title="1">{
+                        return nil, err
+                }</span>
+                <span class="cov8" title="1">return map[string]string{"status": "ok"}, nil</span>
+        }))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/users/{id}/context", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                ctx := r.Context()
+                intern, err := s.GetUser(ctx, r.PathValue("id"))
+                if err != nil || intern.Role != Intern </span><span class="cov8" title="1">{
+                        return nil, ErrNotFound
+                }</span>
+                <span class="cov8" title="1">if !canSeeIntern(u, intern) </span><span class="cov8" title="1">{
+                        return nil, ErrForbidden
+                }</span>
+                <span class="cov8" title="1">tasks, _ := s.tasksOf(ctx, intern.ID)
+                done := 0
+                var next *Task
+                for _, t := range tasks </span><span class="cov8" title="1">{
+                        if t.Status == TaskConfirmed </span><span class="cov0" title="0">{
+                                done++
+                        }</span> else<span class="cov8" title="1"> if next == nil </span><span class="cov8" title="1">{
+                                next = t
+                        }</span>
+                }
+                <span class="cov8" title="1">reqs, _ := s.allRequests(ctx, u)
+                var internReqs []*Request
+                for _, rq := range reqs </span><span class="cov0" title="0">{
+                        if rq.UserID == intern.ID </span><span class="cov0" title="0">{
+                                internReqs = append(internReqs, rq)
+                        }</span>
+                }
+                <span class="cov8" title="1">track, _ := s.tracks[intern.Track]
+                mentor, _ := s.GetUser(ctx, intern.MentorID)
+                lead, _ := s.GetUser(ctx, intern.LeadID)
+                hr, _ := s.GetUser(ctx, intern.HRBPID)
+                return map[string]any{
+                        "user": intern, "track": track, "mentor": mentor, "lead": lead, "hr_bp": hr,
+                        "tasks_total": len(tasks), "tasks_done": done, "next_task": next, "requests": internReqs,
+                }, nil</span>
+        }))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/tasks", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.tasksOf(r.Context(), u.ID)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/tasks/next", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                tasks, _ := s.tasksOf(r.Context(), u.ID)
+                for _, t := range tasks </span><span class="cov8" title="1">{
+                        if t.Status != TaskConfirmed </span><span class="cov8" title="1">{
+                                return t, nil
+                        }</span>
+                }
+                <span class="cov8" title="1">return map[string]string{"message": "все задачи выполнены"}, nil</span>
+        }))
+        <span class="cov8" title="1">mux.HandleFunc("PUT /api/v1/tasks/{id}", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Action string `json:"action"`
+                }
+                _ = decode(r, &amp;b)
+                if b.Action == "" </span><span class="cov8" title="1">{
+                        b.Action = "complete"
+                }</span>
+                <span class="cov8" title="1">return s.taskAction(r.Context(), u, r.PathValue("id"), b.Action)</span>
+        }))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/tracks/me/access", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                track, ok := s.tracks[u.Track]
+                if !ok </span><span class="cov0" title="0">{
+                        return nil, ErrNotFound
+                }</span>
+                <span class="cov8" title="1">accesses, _ := s.listAccesses(r.Context(), u)
+                requested := map[string]bool{}
+                for _, a := range accesses </span><span class="cov0" title="0">{
+                        requested[a.Fields["system"]+"/"+a.Fields["level"]] = true
+                }</span>
+                <span class="cov8" title="1">type item struct {
+                        System, Level, Approver string
+                        Requested               bool
+                }
+                var out []map[string]any
+                for _, a := range track.Access </span><span class="cov8" title="1">{
+                        out = append(out, map[string]any{
+                                "system": a.System, "level": a.Level,
+                                "approver": a.Approver, "requested": requested[a.System+"/"+a.Level],
+                        })
+                }</span>
+                <span class="cov8" title="1">return map[string]any{"track": track.ID, "name": track.Name, "accesses": out}, nil</span>
+        }))
+
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/absences/draft", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var f map[string]string
+                _ = decode(r, &amp;f)
+                return s.CreateAbsenceDraft(r.Context(), u, f)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/absences", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.listAbsences(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/access-requests/draft", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var f map[string]string
+                _ = decode(r, &amp;f)
+                return s.CreateAccessDraft(r.Context(), u, f)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/access-requests", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.listAccesses(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/absences/{id}/submit", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.Transition(r.Context(), u, Absence, r.PathValue("id"), "submit", "")
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/access-requests/{id}/submit", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.Transition(r.Context(), u, Access, r.PathValue("id"), "submit", "")
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/mentor/requests", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.allRequests(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/requests/{type}/{id}/confirm", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.Transition(r.Context(), u, RequestType(r.PathValue("type")), r.PathValue("id"), "confirm", "")
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/requests/{type}/{id}/return", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Comment string `json:"comment"`
+                }
+                _ = json.NewDecoder(r.Body).Decode(&amp;b)
+                return s.Transition(r.Context(), u, RequestType(r.PathValue("type")), r.PathValue("id"), "return", b.Comment)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/lead/requests", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.allRequests(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/requests/{type}/{id}/approve", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.Transition(r.Context(), u, RequestType(r.PathValue("type")), r.PathValue("id"), "approve", "")
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/requests/{type}/{id}/reject", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Comment string `json:"comment"`
+                }
+                _ = json.NewDecoder(r.Body).Decode(&amp;b)
+                return s.Transition(r.Context(), u, RequestType(r.PathValue("type")), r.PathValue("id"), "reject", b.Comment)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/questions", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct{ Text, Context string }
+                _ = decode(r, &amp;b)
+                return s.AskMentor(r.Context(), u, b.Text, b.Context)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/questions", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.questionsFor(r.Context(), u)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/mentor/trainees", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.traineesWithProgress(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/mentor/trainees/{id}", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                ctx := r.Context()
+                intern, err := s.GetUser(ctx, r.PathValue("id"))
+                if err != nil || intern.Role != Intern </span><span class="cov8" title="1">{
+                        return nil, ErrNotFound
+                }</span>
+                <span class="cov8" title="1">if intern.MentorID != u.ID </span><span class="cov0" title="0">{
+                        return nil, ErrForbidden
+                }</span>
+                <span class="cov8" title="1">tasks, _ := s.tasksOf(ctx, intern.ID)
+                reqs, _ := s.allRequests(ctx, u)
+                var own []*Request
+                for _, rq := range reqs </span><span class="cov8" title="1">{
+                        if rq.UserID == intern.ID </span><span class="cov8" title="1">{
+                                own = append(own, rq)
+                        }</span>
+                }
+                <span class="cov8" title="1">return map[string]any{"user": intern, "tasks": tasks, "requests": own}, nil</span>
+        }))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/mentor/trainees/{id}/tasks", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct{ Title, When string }
+                _ = decode(r, &amp;b)
+                return s.AssignTask(r.Context(), u, r.PathValue("id"), b.Title, b.When)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/mentor/questions", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.questionsFor(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/mentor/questions/{id}/answer", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Answer  string `json:"answer"`
+                        AddToKB bool   `json:"add_to_kb"`
+                }
+                _ = decode(r, &amp;b)
+                return s.Answer(r.Context(), u, r.PathValue("id"), b.Answer, b.AddToKB)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/me/notifications", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Type       string `json:"type"`
+                        Text       string `json:"text"`
+                        OncePerDay bool   `json:"once_per_day"`
+                }
+                _ = decode(r, &amp;b)
+                return s.AddAINotification(r.Context(), u, b.Type, b.Text, b.OncePerDay)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/kb/mentor-answers", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.KBAnswers(r.Context(), u)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/lead/team", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.traineesWithProgress(r.Context(), u)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/goals", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.goalsFor(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/goals", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var g Goal
+                _ = decode(r, &amp;g)
+                return s.CreateGoal(r.Context(), u, g)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("PUT /api/v1/goals/{id}", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var g Goal
+                _ = decode(r, &amp;g)
+                return s.UpdateGoal(r.Context(), u, r.PathValue("id"), g)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/hr/trainees", a.handleByRole(HRBP, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.traineesWithProgress(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/hr/trainees/{id}", a.handleByRole(HRBP, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                ctx := r.Context()
+                intern, err := s.GetUser(ctx, r.PathValue("id"))
+                if err != nil || intern.Role != Intern </span><span class="cov8" title="1">{
+                        return nil, ErrNotFound
+                }</span>
+                <span class="cov8" title="1">tasks, _ := s.tasksOf(ctx, intern.ID)
+                reqs, _ := s.allRequests(ctx, u)
+                var own []*Request
+                for _, rq := range reqs </span><span class="cov8" title="1">{
+                        if rq.UserID == intern.ID </span><span class="cov8" title="1">{
+                                own = append(own, rq)
+                        }</span>
+                }
+                <span class="cov8" title="1">return map[string]any{"user": intern, "tasks": tasks, "requests": own}, nil</span>
+        }))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/hr/requests", a.handleByRole(HRBP, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.allRequests(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/hr/goals", a.handleByRole(HRBP, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.goalsFor(r.Context(), u)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/meetings", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var m Meeting
+                _ = decode(r, &amp;m)
+                return s.CreateMeeting(r.Context(), u, m)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/meetings", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.meetingsFor(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/calendar", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.meetingsFor(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/meetings/{id}/notes", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var b struct {
+                        Content string `json:"content"`
+                }
+                _ = decode(r, &amp;b)
+                return s.AddMeetingNote(r.Context(), u, r.PathValue("id"), b.Content)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/stats/me", a.handleByRole(Intern, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.statsFor(r.Context(), u.ID)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/stats/mentor", a.handleByRole(Mentor, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.statsForTrainees(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/stats/team", a.handleByRole(Lead, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.statsForTrainees(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/stats/all", a.handleByRole(HRBP, func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.statsForTrainees(r.Context(), u)
+        }</span>))
+
+        <span class="cov8" title="1">mux.HandleFunc("GET /api/v1/events", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                return s.eventsFor(r.Context(), u)
+        }</span>))
+        <span class="cov8" title="1">mux.HandleFunc("POST /api/v1/events", a.handle(func(u *User, r *http.Request) (any, error) </span><span class="cov8" title="1">{
+                var e Event
+                _ = decode(r, &amp;e)
+                s.logEvent(r.Context(), e.Type, u.ID, e.Text)
+                return map[string]string{"status": "ok"}, nil
+        }</span>))
+
+        <span class="cov8" title="1">return cors(mux)</span>
+}
+
+func (s *Store) traineesWithProgress(ctx context.Context, actor *User) (any, error) <span class="cov8" title="1">{
+        interns, _ := s.internsFor(ctx, actor)
+        type row struct {
+                *User
+                Done, Total int
+        }
+        var out []row
+        for _, in := range interns </span><span class="cov8" title="1">{
+                t, _ := s.tasksOf(ctx, in.ID)
+                d := 0
+                for _, x := range t </span><span class="cov8" title="1">{
+                        if x.Status == TaskConfirmed </span><span class="cov0" title="0">{
+                                d++
+                        }</span>
+                }
+                <span class="cov8" title="1">out = append(out, row{in, d, len(t)})</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+func (s *Store) statsForTrainees(ctx context.Context, actor *User) (any, error) <span class="cov8" title="1">{
+        interns, _ := s.internsFor(ctx, actor)
+        var out []*Stats
+        for _, in := range interns </span><span class="cov8" title="1">{
+                st, err := s.statsFor(ctx, in.ID)
+                if err == nil </span><span class="cov8" title="1">{
+                        out = append(out, st)
+                }</span>
+        }
+        <span class="cov8" title="1">return out, nil</span>
+}
+
+func cors(h http.Handler) http.Handler <span class="cov8" title="1">{
+        return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) </span><span class="cov8" title="1">{
+                w.Header().Set("Access-Control-Allow-Origin", "*")
+                w.Header().Set("Access-Control-Allow-Headers", "Content-Type, X-User-ID")
+                w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, OPTIONS")
+                if r.Method == http.MethodOptions </span><span class="cov8" title="1">{
+                        w.WriteHeader(http.StatusNoContent)
+                        return
+                }</span>
+                <span class="cov8" title="1">h.ServeHTTP(w, r)</span>
+        })
+}
+
+// ==================== MIGRATION / MAIN ====================
+
+func migrate(ctx context.Context, pool *pgxpool.Pool) <span class="cov8" title="1">{
+        var exists bool
+        err := pool.QueryRow(ctx, `
+                SELECT EXISTS (
+                        SELECT 1 FROM information_schema.tables
+                        WHERE table_schema = 'public' AND table_name = 'users'
+                )`).Scan(&amp;exists)
+        if err != nil </span><span class="cov0" title="0">{
+                log.Printf("migration check: %v", err)
+                return
+        }</span>
+        <span class="cov8" title="1">if exists </span><span class="cov8" title="1">{
+                log.Println("migration: 001 already applied")
+        }</span> else<span class="cov8" title="1"> {
+                applyMigration(ctx, pool, "migrations/001_init.sql")
+        }</span>
+        // Последующие миграции написаны идемпотентно и применяются при каждом старте.
+        <span class="cov8" title="1">applyMigration(ctx, pool, "migrations/002_kb_answers.sql")</span>
+}
+
+func applyMigration(ctx context.Context, pool *pgxpool.Pool, path string) <span class="cov8" title="1">{
+        sql, err := os.ReadFile(path)
+        if err != nil </span><span class="cov0" title="0">{
+                log.Fatalf("read migration %s: %v", path, err)
+        }</span>
+        <span class="cov8" title="1">if _, err := pool.Exec(ctx, string(sql)); err != nil </span><span class="cov0" title="0">{
+                log.Fatalf("migration %s failed: %v", path, err)
+        }</span>
+        <span class="cov8" title="1">log.Printf("migration: %s applied", path)</span>
+}
+
+// newServer подключается к базе, применяет миграции и собирает обработчик API.
+// Вынесено из main, чтобы запуск целиком проверялся тестом на настоящей базе.
+func newServer(ctx context.Context) (http.Handler, *pgxpool.Pool, string, error) <span class="cov8" title="1">{
+        port := getenv("PORT", "8080")
+        dsn := getenv("DATABASE_URL", "postgres://buddy:buddy@localhost:5432/buddy?sslmode=disable")
+        pool, err := pgxpool.New(ctx, dsn)
+        if err != nil </span><span class="cov8" title="1">{
+                return nil, nil, "", fmt.Errorf("db: %w", err)
+        }</span>
+        <span class="cov8" title="1">if err := pool.Ping(ctx); err != nil </span><span class="cov8" title="1">{
+                pool.Close()
+                return nil, nil, "", fmt.Errorf("ping db: %w", err)
+        }</span>
+        <span class="cov8" title="1">log.Println("PostgreSQL connected")
+        migrate(ctx, pool)
+        s, err := NewStore(ctx, pool, getenv("CHECKLIST_PATH", "avito_checklist.json"), getenv("TRACKS_PATH", "avito_tracks.json"))
+        if err != nil </span><span class="cov8" title="1">{
+                pool.Close()
+                return nil, nil, "", fmt.Errorf("store: %w", err)
+        }</span>
+        <span class="cov8" title="1">return (&amp;API{s: s}).Routes(), pool, port, nil</span>
+}
+
+func main() <span class="cov0" title="0">{
+        handler, pool, port, err := newServer(context.Background())
+        if err != nil </span><span class="cov0" title="0">{
+                log.Fatal(err)
+        }</span>
+        <span class="cov0" title="0">defer pool.Close()
+        log.Printf("AI-buddy API на :%s", port)
+        log.Fatal(http.ListenAndServe(":"+port, handler))</span>
+}
+
+func getenv(key, def string) string <span class="cov8" title="1">{
+        if v := os.Getenv(key); v != "" </span><span class="cov8" title="1">{
+                return v
+        }</span>
+        <span class="cov8" title="1">return def</span>
+}
+</pre>
+		
+		</div>
+	</body>
+	<script>
+	(function() {
+		var files = document.getElementById('files');
+		var visible;
+		files.addEventListener('change', onChange, false);
+		function select(part) {
+			if (visible)
+				visible.style.display = 'none';
+			visible = document.getElementById(part);
+			if (!visible)
+				return;
+			files.value = part;
+			visible.style.display = 'block';
+			location.hash = part;
+		}
+		function onChange() {
+			select(files.value);
+			window.scrollTo(0, 0);
+		}
+		if (location.hash != "") {
+			select(location.hash.substr(1));
+		}
+		if (!visible) {
+			select("file0");
+		}
+	})();
+	</script>
+</html>
