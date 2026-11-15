@@ -340,7 +340,7 @@ cd ai && pip install -r requirements.txt && LLM_API_KEY= python -m pytest --cov=
 # интеграционные тесты агента на настоящем pgvector (отдельная база!):
 TEST_DATABASE_URL=postgresql://buddy:buddy@localhost:5432/buddy_test LLM_API_KEY= python -m pytest        # 85 passed, 94%
 docker compose --profile test up test                                                               # Go, покрытие 88%
-cd frontend && npm ci && npm run test:coverage                                                      # интерфейс, 39 тестов, 99,4%
+cd frontend && npm ci && npm run test:coverage                                                      # интерфейс, 40 тестов, 99,4%
 ```
 Всё сразу с HTML-отчётами и проверкой спецификаций: `docker compose up -d postgres && ./scripts/coverage.sh` → `coverage/SUMMARY.md`. Требование кейса (больше 80% по коду команды) выполнено во всех трёх частях.
 
