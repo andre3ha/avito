@@ -432,7 +432,7 @@ docker compose exec ai python -m app.rag.eval --questions /tmp/q.json   # кач
 
 | Часть | Код | Тесты | Покрытие |
 |---|---|---|---|
-| Бэкенд (Go) | `main.go` | 23 теста на настоящем PostgreSQL | **88,4%** инструкций |
+| Бэкенд (Go) | `main.go` | 24 теста на настоящем PostgreSQL | **88,4%** инструкций |
 | Агент, RAG, ИИ-крон, MCP (Python) | `ai/app/` | 85 тестов, из них 2 на настоящем pgvector | **93,6%** строк |
 | Интерфейс (JavaScript) | `frontend/app.js` | 40 тестов: jsdom, сценарии трёх ролей | **99,4%** строк |
 
