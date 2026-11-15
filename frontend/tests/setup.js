@@ -6,3 +6,7 @@ Object.defineProperty(globalThis, 'localStorage', {
   configurable: true,
   writable: true,
 });
+
+// jsdom не умеет прокрутку окна — интерфейс прокручивает страницу наверх при смене раздела.
+globalThis.jsdom.window.scrollTo = () => {};
+window.scrollTo = () => {};
