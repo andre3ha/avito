@@ -57,9 +57,10 @@ type TrackAccess struct {
 }
 
 type TrackTask struct {
-	Title string `json:"title"`
-	When  string `json:"when"`
-	Order int    `json:"order"`
+	Title    string   `json:"title"`
+	When     string   `json:"when"`
+	Order    int      `json:"order"`
+	Subtasks []string `json:"subtasks,omitempty"`
 }
 
 type TrackGoalStep struct {
@@ -404,12 +405,18 @@ func (s *Store) seedTasks(ctx context.Context) error {
 		if track, ok := s.tracks[u.Track]; ok {
 			for _, step := range track.Goals.Steps {
 				for _, t := range step.Tasks {
+					// Пункт чек-листа направления — самостоятельный шаг маршрута, как в Excel;
+					// название блока (step.Title) — только группировка в avito_tracks.json.
 					id := newID("task")
-					subtasks, _ := json.Marshal([]string{})
+					sub := t.Subtasks
+					if sub == nil {
+						sub = []string{}
+					}
+					subtasks, _ := json.Marshal(sub)
 					_, err := s.pool.Exec(ctx, `
 						INSERT INTO tasks (id, user_id, intern_id, title, subtasks, when_stage, "order", status, category)
 						VALUES ($1,$2,$2,$3,$4,$5,$6,'pending','learning')`,
-						id, u.ID, step.Title+": "+t.Title, subtasks, t.When, t.Order)
+						id, u.ID, t.Title, subtasks, t.When, t.Order)
 					if err != nil {
 						return fmt.Errorf("seed track task: %w", err)
 					}
@@ -1623,6 +1630,7 @@ func (a *API) Routes() http.Handler {
 		return map[string]any{
 			"user": intern, "track": track, "mentor": mentor, "lead": lead, "hr_bp": hr,
 			"tasks_total": len(tasks), "tasks_done": done, "next_task": next, "requests": internReqs,
+			"tasks": tasks,
 		}, nil
 	}))
 

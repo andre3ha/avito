@@ -46,11 +46,11 @@
 - Проверяется: `ai/tests/test_mentor_answers.py::test_search_survives_backend_and_sync_failures`
 
 ### Requirement: Ссылка на наставника и метрика
-Фрагмент ДОЛЖЕН (MUST) подписываться «ответ наставника, имя, дата»; когда он найден, пишется событие kb.mentor_answer_found для счётчика на главной наставника.
+Фрагмент ДОЛЖЕН (MUST) подписываться «ответ наставника, имя, дата»; когда он найден, пишется событие kb.mentor_answer_found для счётчика в профиле наставника.
 
 #### Scenario: Ответ найден другим стажёром
 - **WHEN** поиск вернул фрагмент с меткой M
 - **THEN** агент пишет событие, а наставник видит счётчик «раз AI-buddy нашёл их»
 - Проверяется: `ai/tests/test_mentor_answers.py::test_answer_chunk_is_visible_to_whole_team_and_cites_mentor`
 - Проверяется: `ai/tests/test_mentor_answers.py::test_agent_logs_metric_when_mentor_answer_found`
-- Проверяется: `frontend/tests/mentor.test.js — «главная: стажёры, счётчики, повестка 1:1, база знаний команды, лента событий»`
+- Проверяется: `frontend/tests/mentor.test.js — «профиль: статистика по стажёрам и база знаний команды»`
