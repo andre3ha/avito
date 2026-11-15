@@ -1639,14 +1639,6 @@ const bubbleText = (m) => (m.from === 'assistant' ? `<div class="md">${md(m.text
 function chatExtras(m) {
   let h = '';
   if (m.status) h += `<span class="ai-status">${esc(m.status)}</span>`;
-  if (m.sources && m.sources.length) {
-    const uniq = [
-      ...new Set(
-        m.sources.map((x) => (x.title || '') + (x.section && x.section !== x.title ? ' → ' + x.section : '')),
-      ),
-    ];
-    h += `<div class="ai-sources">Источник: ${uniq.map(esc).join('; ')}</div>`;
-  }
   (m.actions || []).forEach((a) => {
     const f = Object.entries(a.fields || {})
       .map(([k, v]) => `<div><b>${esc(k)}:</b> ${esc(v)}</div>`)
