@@ -33,8 +33,6 @@ def chunks(text, size=40):
 def finish(text, sources, drafts, **info):
     for part in chunks(text):
         yield event("token", {"text": part})
-    if sources:
-        yield event("sources", sources)
     for draft in drafts:
         yield event("action_draft", draft)
     yield event("done", {"answer": text, **info})
