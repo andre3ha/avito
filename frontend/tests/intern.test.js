@@ -317,10 +317,16 @@ describe('стажёр', () => {
     await click('tr[data-act="request:ABS-1"]');
     await click('[data-act="close"]');
     expect($('#modal').classList.contains('open')).toBe(false);
+    // длинная история: раньше после обрезки до 24 сообщений «первым» оставалось старое сообщение
+    for (let i = 0; i < 30; i++) app.state.chat.push({ from: 'user', text: 'старое ' + i });
+    app.state.chat = app.state.chat.slice(-24);
     await click('#reset');
-    expect(app.state.chat).toHaveLength(1);
+    expect(app.state.chat).toHaveLength(0); // очистка — полностью пустой чат
     expect(app.state.aiConv).toBe(null);
-    expect(JSON.parse(localStorage.getItem('pulse_avito_v3')).chat).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem('pulse_avito_v3')).chat).toHaveLength(0);
+    await page('chat');
+    expect($$('.bubble')).toHaveLength(0);
+    expect($('.chat-empty').textContent).toContain('Привет! Я AI-buddy.');
     app.state.page = 'knowledge'; // старого справочника больше нет — открывается главная
     app.render();
     expect($('#breadcrumb').textContent).toBe('Главная');
