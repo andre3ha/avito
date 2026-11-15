@@ -3,7 +3,18 @@ import { boot } from './fake.js';
 
 let app;
 beforeAll(async () => {
-  ({ app } = await boot());
+  // история из старой версии: приветствие хранилось первым сообщением
+  const chat = [
+    { from: 'assistant', text: 'Привет! Я AI-buddy. Отвечаю по базе знаний команды.' },
+    { from: 'user', text: 'вопрос' },
+  ];
+  ({ app } = await boot({ storage: { chat } }));
+});
+
+describe('история чата', () => {
+  it('приветствие из старой версии не попадает в историю', () => {
+    expect(app.state.chat).toEqual([{ from: 'user', text: 'вопрос' }]);
+  });
 });
 
 describe('Markdown в ответах помощника', () => {

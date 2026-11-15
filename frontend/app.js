@@ -109,12 +109,7 @@ let state = Object.assign(
     role: 'intern',
     page: 'home',
     focus: 'intern-1',
-    chat: [
-      {
-        from: 'assistant',
-        text: 'Привет! Я AI-buddy. Отвечаю по базе знаний команды, оформляю отгулы и доступы и подсказываю следующий шаг адаптации.',
-      },
-    ],
+    chat: [],
     aiConv: null,
     noteCache: {},
     open: null,
@@ -122,6 +117,11 @@ let state = Object.assign(
   },
   ui,
   blank(),
+);
+/* Приветствие больше не хранится в истории (раньше оно было первым сообщением, а после обрезки
+ * истории до 24 сообщений «первым» становилось любое старое — и оно переживало очистку чата). */
+state.chat = (Array.isArray(state.chat) ? state.chat : []).filter(
+  (m) => !(m.from === 'assistant' && /^Привет! Я AI-buddy\./.test(m.text || '')),
 );
 const save = () => {
   try {
@@ -935,7 +935,7 @@ function chat() {
   if (state.role !== 'intern') return '';
   return (
     title('Стажёр', 'Помощник') +
-    `<section class="chat-window"><div class="chat-top"><strong>AI-buddy</strong><span class="tag green" id="aiBadge">отвечает по базе знаний команды</span></div><div class="chat-log" id="chatLog">${state.chat.map((m) => `<div class="bubble ${m.from}"><span class="sender">${m.from === 'user' ? 'Вы' : 'AI-buddy'}</span>${bubbleText(m)}${chatExtras(m)}</div>`).join('')}</div><div class="scenarios">${SCENARIOS.map((s) => `<button data-ask="${esc(s[2])}"><strong>${s[0]}</strong><span>${s[1]}</span></button>`).join('')}</div><form class="chat-compose" id="chatForm"><input id="chatInput" maxlength="600" placeholder="Например: хочу отгул 27 ноября" required autocomplete="off"><button class="btn" type="submit">Отправить ↗</button></form></section>`
+    `<section class="chat-window"><div class="chat-top"><strong>AI-buddy</strong><span class="tag green" id="aiBadge">отвечает по базе знаний команды</span></div><div class="chat-log" id="chatLog">${state.chat.length ? '' : '<div class="chat-empty"><strong>Привет! Я AI-buddy.</strong><span>Отвечаю по базе знаний команды, оформляю отгулы и доступы и подсказываю следующий шаг адаптации. Напиши вопрос или выбери сценарий ниже.</span></div>'}${state.chat.map((m) => `<div class="bubble ${m.from}"><span class="sender">${m.from === 'user' ? 'Вы' : 'AI-buddy'}</span>${bubbleText(m)}${chatExtras(m)}</div>`).join('')}</div><div class="scenarios">${SCENARIOS.map((s) => `<button data-ask="${esc(s[2])}"><strong>${s[0]}</strong><span>${s[1]}</span></button>`).join('')}</div><form class="chat-compose" id="chatForm"><input id="chatInput" maxlength="600" placeholder="Например: хочу отгул 27 ноября" required autocomplete="off"><button class="btn" type="submit">Отправить ↗</button></form></section>`
   );
 }
 function respond(q) {
@@ -1472,7 +1472,7 @@ function act(a) {
 $('role').addEventListener('change', (e) => switchRole(e.target.value));
 $('reset').addEventListener('click', () => {
   if (confirm('Очистить историю чата в этом браузере? Данные в бэкенде не изменятся.')) {
-    state.chat = state.chat.slice(0, 1);
+    state.chat = [];
     state.aiConv = null;
     save();
     render();
