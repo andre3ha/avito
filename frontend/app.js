@@ -73,6 +73,9 @@ const EV = {
   'chat.action.mentor_question': 'Вопрос наставнику из чата',
   'question.added_to_kb': 'Ответ наставника добавлен в базу знаний',
   'kb.mentor_answer_found': 'AI-buddy ответил ответом наставника из базы',
+  'ai.digest.sent': 'AI-buddy прислал утренний дайджест',
+  'ai.overdue.sent': 'AI-buddy напомнил о просроченных шагах',
+  'ai.agenda.sent': 'AI-buddy собрал повестку 1:1',
 };
 
 /* ---------- состояние: интерфейс хранится в браузере, данные приходят с бэкенда ---------- */
@@ -114,6 +117,8 @@ let state = Object.assign(
     ],
     aiConv: null,
     noteCache: {},
+    open: null,
+    calMonth: 0,
   },
   ui,
   blank(),
@@ -129,6 +134,7 @@ const save = () => {
         chat: state.chat,
         aiConv: state.aiConv,
         noteCache: state.noteCache,
+        open: state.open,
       }),
     );
   } catch (e) {}
@@ -196,15 +202,21 @@ function mapPerson(p, mentorName) {
     track: TRACK[p.track] || p.track || '',
     mentor: mentorName || '—',
     start: dmy(p.start_date),
+    startRaw: p.start_date || '',
     done: p.Done,
     total: p.Total,
   };
 }
+/* Шаг наставника к цели руководителя хранится в названии: «Шаг (цель: Название цели)». */
+const GOAL_TAG = /\s*\(цель: (.+)\)$/;
 function mapTask(t) {
+  const g = String(t.title || '').match(GOAL_TAG);
   return {
     id: t.id,
     person: t.intern_id || t.user_id,
-    title: t.title,
+    title: g ? t.title.replace(GOAL_TAG, '') : t.title,
+    goal: g ? g[1] : '',
+    subs: arr(t.subtasks),
     desc: arr(t.subtasks).join(' · ') || CAT[t.category] || '',
     phase: WHEN[t.when] || t.when,
     when: t.when,
@@ -228,6 +240,8 @@ function mapReq(r) {
     person: r.user_id,
     kind,
     detail: f.comment || f.reason || '',
+    from: f.date_from || '',
+    to: f.date_to || f.date_from || '',
     raw: r.status,
     status: RS[r.status] || r.status,
     ticket: r.ticket || '',
@@ -279,12 +293,17 @@ const who = (id) => {
     r = roleOf(id);
   return n ? (r ? `${n}, ${r}` : n) : r ? r[0].toUpperCase() + r.slice(1) : id;
 };
+/* Период цели хранится в начале описания: «Период: 2026-11-16 — 2026-12-31. Критерии». */
+const PERIOD = /^Период: (\d{4}-\d\d-\d\d) — (\d{4}-\d\d-\d\d)\.?\s*/;
 function mapGoal(g) {
+  const pm = String(g.description || '').match(PERIOD);
   return {
     id: g.id,
     person: g.intern_id,
     title: g.title,
     description: g.description || '',
+    period: pm ? `${dmy(pm[1])} — ${dmy(pm[2])}` : '',
+    criteria: String(g.description || '').replace(PERIOD, ''),
     deadlineRaw: (g.deadline || '').slice(0, 10),
     deadline: dmy((g.deadline || '').slice(0, 10)),
     raw: g.status,
@@ -311,7 +330,7 @@ async function sync() {
     const [ev, nt] = await Promise.all([api('/events'), api('/notifications')]);
     D.notifs = arr(nt);
     if (role === 'intern') {
-      const [ctx, t, ab, ac, g, q, acc] = await Promise.all([
+      const [ctx, t, ab, ac, g, q, acc, mt] = await Promise.all([
         api('/users/' + D.me.id + '/context'),
         api('/tasks'),
         api('/absences'),
@@ -319,7 +338,9 @@ async function sync() {
         api('/goals').catch(() => []),
         api('/questions'),
         api('/tracks/me/access'),
+        api('/meetings').catch(() => []),
       ]);
+      D.meetings = arr(mt);
       D.ctx = ctx;
       D.people = [
         mapPerson({ ...D.me, Done: ctx.tasks_done, Total: ctx.tasks_total }, ctx.mentor && ctx.mentor.name),
@@ -352,6 +373,7 @@ async function sync() {
       } else {
         const ctxs = await Promise.all(list.map((p) => api('/users/' + p.id + '/context').catch(() => null)));
         D.people = list.map((p, i) => mapPerson(p, ctxs[i] && ctxs[i].mentor && ctxs[i].mentor.name));
+        D.tasks = ctxs.flatMap((c) => arr(c && c.tasks)); // шаги стажёров — для «Команды» как у наставника
         D.ctxs = ctxs;
       }
     }
@@ -391,6 +413,7 @@ async function sync() {
     }));
     if (!state.people.some((p) => p.id === state.focus))
       state.focus = state.people[0] ? state.people[0].id : state.focus;
+    if (state.open && !state.people.some((p) => p.id === state.open)) state.open = null;
     state.live = true;
     state.err = '';
   } catch (e) {
@@ -433,14 +456,14 @@ const pendingMine = () =>
 const statusClass = (s) =>
   ['Выполнено', 'Согласована', 'Оформлена'].includes(s)
     ? 'green'
-    : ['Отклонена', 'Возвращена', 'Возвращено', 'Под риском'].includes(s)
+    : ['Отклонена', 'Возвращена', 'Возвращено', 'Под риском', 'Долг'].includes(s)
       ? 'orange'
       : ['У наставника', 'У руководителя', 'В работе', 'Ждёт подтверждения'].includes(s)
         ? 'blue'
         : '';
 const status = (s) => `<span class="tag ${statusClass(s)}">${esc(s)}</span>`;
-const title = (eyebrow, heading, desc) =>
-  `<div class="hero"><div><div class="eyebrow">${eyebrow}</div><h1 class="headline">${heading}</h1><p class="lede">${desc}</p></div><div class="date">HACK&CHANGE / 2026<br>${state.live ? 'ДАННЫЕ ИЗ API' : 'API НЕДОСТУПЕН'}</div></div>`;
+const title = (eyebrow, heading) =>
+  `<div class="hero"><div><div class="eyebrow">${eyebrow}</div><h1 class="headline">${heading}</h1></div></div>`;
 const btn = (label, action, extra = '') =>
   `<button class="btn ${extra}" data-act="${esc(action)}">${label}</button>`;
 const met = (label, num, desc) =>
@@ -451,6 +474,50 @@ const banner = () =>
     : state.live
       ? ''
       : `<div class="notice warn">Бэкенд недоступен: ${esc(state.err)}. Проверь, что запущен сервис api.</div><div class="spacer"></div>`;
+const firstName = (n) => esc(String(n || '').split(' ')[0]);
+
+/* ---------- даты: сроки этапов считаются от даты старта стажёра ---------- */
+const WHEN_DAYS = { W1: 7, W2: 14, W3: 21, W4: 28, M1: 30, M2: 60, M3: 90 };
+const now = () => new Date(window.PULSE_TODAY || Date.now());
+const pad = (n) => String(n).padStart(2, '0');
+const dkey = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+const parseDT = (s) => {
+  if (!s) return null;
+  let v = String(s).trim();
+  if (/^\d{4}-\d\d-\d\d$/.test(v)) v += 'T12:00:00';
+  v = v.replace(' ', 'T').replace(/([+-]\d\d)$/, '$1:00');
+  const d = new Date(v);
+  return isNaN(d) ? null : d;
+};
+const addDays = (d, n) => {
+  const x = new Date(d);
+  x.setDate(x.getDate() + n);
+  return x;
+};
+const daysSince = (s) => Math.round((parseDT(dkey(now())) - s) / 864e5); // 0 — день старта
+const hm = (d) => `${pad(d.getHours())}:${pad(d.getMinutes())}`;
+const startOf = (id) => parseDT((state.people.find((p) => p.id === id) || {}).startRaw);
+function dueOf(t) {
+  const s = startOf(t.person),
+    n = WHEN_DAYS[t.when];
+  return s && n ? addDays(s, n - 1) : null; // последний день этапа
+}
+/* Текущий этап: первый, чей срок ещё не прошёл. Долг — незакрытый шаг прошедшего этапа. */
+function currentPhase(id) {
+  const tt = tasks(id),
+    list = WHEN_ORDER.filter((w) => tt.some((t) => t.when === w)),
+    s = startOf(id);
+  if (!list.length) return '';
+  if (!s) return list[0];
+  const d = daysSince(s);
+  return list.find((w) => !(w in WHEN_DAYS) || WHEN_DAYS[w] > d) || list[list.length - 1];
+}
+const isDebt = (t) => {
+  if (t.done || t.status === 'done_by_intern') return false;
+  const due = dueOf(t);
+  return !!due && dkey(due) < dkey(now());
+};
+const debts = (id) => tasks(id).filter(isDebt);
 
 /* ---------- экраны ---------- */
 function navItems() {
@@ -461,30 +528,41 @@ function navItems() {
         ['chat', '', 'Помощник'],
         ['onboard', '', 'Маршрут адаптации'],
         ['requests', '', 'Мои заявки'],
-        ['knowledge', '', 'Справочник'],
       ]
     : state.role === 'mentor'
       ? [
           ['home', '', 'Главная'],
           ['people', '', 'Стажёры'],
-          ['onboard', '', 'Контроль этапов'],
           ['requests', '', 'Заявки'],
           ['questions', q, 'Вопросы'],
-          ['notes', '', 'Встречи и заметки'],
-          ['knowledge', '', 'Справочник'],
+          ['notes', '', 'Встречи'],
         ]
       : [
           ['home', '', 'Главная'],
           ['people', '', 'Команда'],
-          ['goals', '', 'Цели и ожидания'],
+          ['goals', '', 'Цели'],
           ['requests', '', 'Согласования'],
-          ['knowledge', '', 'База знаний'],
+          ['notes', '', 'Встречи'],
         ];
+}
+function setPage(p) {
+  if (state.page !== p) {
+    state.phaseOpen = null; // в маршрут заходим с открытым текущим этапом
+    state.calDay = null;
+  }
+  const moved = state.page !== p;
+  state.page = p;
+  render();
+  if (moved) window.scrollTo?.(0, 0);
 }
 function switchRole(role) {
   state.role = role;
   state.page = 'home';
   state.focus = role === 'intern' ? 'intern-1' : state.focus;
+  state.open = null;
+  state.phaseOpen = null;
+  state.calMonth = 0;
+  state.calDay = null;
   Object.assign(state, blank());
   save();
   render();
@@ -493,7 +571,7 @@ function switchRole(role) {
 function render() {
   const role = state.role,
     nav = navItems();
-  if (!nav.some((x) => x[0] === state.page)) state.page = 'home';
+  if (state.page !== 'profile' && !nav.some((x) => x[0] === state.page)) state.page = 'home';
   $('role').value = role;
   const cnt = { requests: pendingMine().length };
   $('nav').innerHTML = nav
@@ -502,7 +580,10 @@ function render() {
       return `<button data-page="${x[0]}" class="${state.page === x[0] ? 'active' : ''}">${x[2]}${c ? ` <span class="count">${c}</span>` : ''}</button>`;
     })
     .join('');
-  $('breadcrumb').textContent = nav.find((x) => x[0] === state.page)[2];
+  $('breadcrumb').textContent =
+    state.page === 'profile' ? 'Профиль' : nav.find((x) => x[0] === state.page)[2];
+  $('env').textContent = !state.loaded ? 'Загрузка…' : state.live ? 'Данные из API' : 'API недоступен';
+  $('profileLink').classList.toggle('active', state.page === 'profile');
   const me = state.me;
   $('who').textContent = me ? me.name : '…';
   $('initials').textContent = me ? initials(me.name) : '…';
@@ -515,55 +596,191 @@ function render() {
     : '';
   const view = {
     home: role === 'intern' ? internHome : role === 'mentor' ? mentorHome : leadHome,
-    onboard: role === 'intern' ? onboarding : mentorOnboard,
+    onboard: onboarding,
     chat,
     requests: requestPage,
-    knowledge,
     people: peopleView,
     notes,
     goals: goalsView,
     questions: questionsView,
+    profile: profileView,
   };
-  $('content').innerHTML =
-    banner() +
-    (view[state.page] || internHome)() +
-    `<footer class="footer">ПУЛЬС · Прототип для Hack&Change 2026. Данные синтетические и приходят из бэкенда прототипа; реальные системы Авито не подключены. Роли переключаются в левом меню.</footer>`;
+  $('content').innerHTML = banner() + (view[state.page] || internHome)();
   save();
 }
 
+/* ---------- календарь: шаги и долги, встречи, уведомления, отсутствия, сроки целей ---------- */
+const KINDL = {
+  task: 'Срок шага',
+  debt: 'Долг',
+  meeting: 'Встреча',
+  notif: 'Уведомление',
+  goal: 'Срок цели',
+  absence: 'Отсутствие',
+};
+function meetingItems(list, out) {
+  list.forEach((m) => {
+    const d = parseDT(m.starts_at);
+    if (d)
+      out.push({
+        date: dkey(d),
+        kind: 'meeting',
+        text: `${m.title} · ${hm(d)}${state.role === 'intern' ? '' : ' · ' + nameOf(m.participant_id)}`,
+      });
+  });
+}
+function absenceItems(reqs, out) {
+  reqs
+    .filter(
+      (r) => r.type === 'absences' && ['submitted', 'mentor_confirmed', 'approved', 'issued'].includes(r.raw),
+    )
+    .forEach((r) => {
+      const to = parseDT(r.to) || parseDT(r.from);
+      for (let d = parseDT(r.from), i = 0; d && d <= to && i < 31; d = addDays(d, 1), i++)
+        out.push({
+          date: dkey(d),
+          kind: 'absence',
+          text: `${r.kind.split(' · ')[0]}${state.role === 'intern' ? '' : ' · ' + nameOf(r.person)} — ${r.status.toLowerCase()}`,
+        });
+    });
+}
+function internCal() {
+  const id = state.focus,
+    out = [];
+  tasks(id).forEach((t) => {
+    const due = !t.done && dueOf(t);
+    if (due)
+      out.push({
+        date: dkey(due),
+        kind: isDebt(t) ? 'debt' : 'task',
+        text: (isDebt(t) ? 'Долг: ' : '') + t.title,
+      });
+  });
+  meetingItems(
+    state.meetings.filter((m) => m.participant_id === id),
+    out,
+  );
+  state.notifs.forEach((n) => {
+    const d = parseDT(n.created_at);
+    if (d)
+      out.push({
+        date: dkey(d),
+        kind: 'notif',
+        text: /^ai\./.test(n.type)
+          ? n.type === 'ai.overdue'
+            ? 'AI-buddy: напоминание о просрочках'
+            : 'AI-buddy: утренний дайджест'
+          : n.text,
+      });
+  });
+  absenceItems(requests(id), out);
+  return out;
+}
+function staffCal() {
+  const out = [];
+  meetingItems(state.meetings, out);
+  absenceItems(state.requests, out);
+  if (state.role === 'lead')
+    state.goals.forEach((g) => {
+      if (g.deadlineRaw)
+        out.push({ date: g.deadlineRaw, kind: 'goal', text: `${g.title} · ${nameOf(g.person)}` });
+    });
+  return out;
+}
+function calendarHTML(items, heading) {
+  const t = now(),
+    base = new Date(t.getFullYear(), t.getMonth() + (state.calMonth || 0), 1),
+    y = base.getFullYear(),
+    m = base.getMonth(),
+    lead = (base.getDay() + 6) % 7,
+    days = new Date(y, m + 1, 0).getDate(),
+    today = dkey(t),
+    sel = state.calDay,
+    by = {};
+  items.forEach((i) => (by[i.date] = by[i.date] || []).push(i));
+  let cells = '<div class="cal-cell blank"></div>'.repeat(lead);
+  for (let d = 1; d <= days; d++) {
+    const k = `${y}-${pad(m + 1)}-${pad(d)}`,
+      list = by[k] || [];
+    cells += `<button class="cal-cell${k === today ? ' today' : ''}${k === sel ? ' sel' : ''}${list.length ? ' has' : ''}" data-act="day:${k}" aria-label="${dmy(k)}: событий ${list.length}"><span class="cal-num">${d}</span><span class="cal-dots">${list
+      .slice(0, 3)
+      .map((i) => `<i class="k-${i.kind}"></i>`)
+      .join('')}${list.length > 3 ? `<em>+${list.length - 3}</em>` : ''}</span></button>`;
+  }
+  const kinds = Object.keys(KINDL).filter((k) => items.some((i) => i.kind === k)),
+    side = sel
+      ? by[sel] || []
+      : items
+          .filter((i) => i.date >= today)
+          .sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+          .slice(0, 7);
+  return `<section class="panel cal"><div class="section-head"><h2>${heading}</h2><div class="cal-nav"><button data-act="cal:-1" aria-label="Предыдущий месяц">‹</button><span>${base.toLocaleDateString('ru-RU', { month: 'long', year: 'numeric' })}</span><button data-act="cal:1" aria-label="Следующий месяц">›</button></div></div><div class="cal-grid"><div><div class="cal-week">${['Пн', 'Вт', 'Ср', 'Чт', 'Пт', 'Сб', 'Вс'].map((x) => `<span>${x}</span>`).join('')}</div><div class="cal-days">${cells}</div><div class="cal-legend">${kinds.map((k) => `<span><i class="k-${k}"></i>${KINDL[k]}</span>`).join('')}</div></div><div class="cal-side"><div class="cal-side-head"><strong>${sel ? dmy(sel) : 'Ближайшее'}</strong>${sel ? '<button class="linkbutton" data-act="day:">Показать ближайшее</button>' : ''}</div>${
+    side
+      .map(
+        (i) =>
+          `<div class="cal-item k-${i.kind}"><span>${esc(i.text)}</span><small>${sel ? KINDL[i.kind] : dm(i.date) + ' · ' + KINDL[i.kind]}</small></div>`,
+      )
+      .join('') || `<div class="empty">${sel ? 'На этот день ничего нет.' : 'Ничего не запланировано.'}</div>`
+  }</div></div></section>`;
+}
+
+/* ---------- стажёр: главная с инструкцией, командой и календарём ---------- */
+const GUIDE = [
+  [
+    'go:chat',
+    'Помощник',
+    'Спроси своими словами или выбери сценарий: оформить заявление, получить доступы, узнать следующий шаг, передать вопрос наставнику. Заявку помощник готовит черновиком — она уходит только после твоего «Подтвердить».',
+  ],
+  [
+    'go:onboard',
+    'Маршрут адаптации',
+    'Чек-лист стажировки по неделям и месяцам. Открыта текущая неделя — нажми на другую, чтобы раскрыть её шаги. Отмечай выполненное, у каждого шага есть «Спросить AI».',
+  ],
+  [
+    'go:requests',
+    'Мои заявки',
+    'Отгулы, отпуска и доступы с текущим статусом и твои вопросы наставнику. Нажми на заявку — увидишь, кто и когда её рассматривал.',
+  ],
+  [
+    'go:profile',
+    'Профиль',
+    'Личная статистика: прогресс по этапам, долги, заявки и цели. Открывается по клику на твоё имя внизу меню.',
+  ],
+];
+const FLOW = [
+  ['Спроси', 'помощника в чате или выбери готовый сценарий'],
+  ['Проверь черновик', 'помощник собирает заявку — подтверди или отмени'],
+  ['Наставник и руководитель', 'наставник подтверждает, руководитель согласует'],
+  ['Получи результат', 'статус в «Моих заявках» и уведомление в календаре'],
+];
+const CONTACTS = [
+  [
+    'mentor',
+    'Наставник',
+    'Первая задача, ревью и обратная связь, вопросы, которых нет в базе знаний. Подтверждает заявки и рабочие шаги.',
+  ],
+  [
+    'lead',
+    'Руководитель',
+    'Цели стажировки и ожидания по результату. Согласует отгулы и доступы после наставника.',
+  ],
+  ['hr_bp', 'HR BP', 'Оформление, отпуск и больничный, экватор и выпускной, вопросы о стажировке в целом.'],
+];
 function internHome() {
   const p = mine(),
-    tt = tasks(p.id),
-    done = tt.filter((t) => t.done).length,
-    req = requests(p.id),
-    gg = goals(p.id),
-    mentor = (state.ctx && state.ctx.mentor && state.ctx.mentor.name) || p.mentor;
+    c = state.ctx || {};
   return (
-    title(
-      '01 / Личный кабинет',
-      'Начни с понятного.',
-      `Привет, ${esc((p.name || '').split(' ')[0])}. Здесь собраны шаги адаптации, рабочие запросы и ближайшие задачи команды ${esc(p.team)}.`,
-    ) +
-    `<div class="metrics">${met('Прогресс', pct(p.id) + '%', 'Подтверждено шагов')}${met('Чек-лист', done + '/' + tt.length, 'Пункты адаптации')}${met('Заявки', req.length, 'За всё время')}${met('Цели', gg.filter((x) => x.raw === 'achieved').length + '/' + gg.length, 'Согласованные результаты')}</div>${digestPanel()}
- <div class="duo"><section class="panel"><div class="section-head"><h2>Следующие действия</h2>${btn('Полный маршрут →', 'go:onboard', 'light')}</div><p class="small muted">Не весь онбординг сразу. Только то, что сейчас требует внимания.</p><div class="tasklist">${
-   tt
-     .filter((x) => !x.done)
-     .slice(0, 4)
-     .map(taskHTML)
-     .join('') || '<div class="empty">Все шаги выполнены.</div>'
- }</div></section>
- <section class="panel dark"><div class="kicker">Точка опоры</div><div class="impact">${String(left(p.id)).padStart(2, '0')}<span style="color:#00aaff">/</span>${String(tt.length).padStart(2, '0')}</div><h2 style="font-size:21px;letter-spacing:-.6px">Не знаешь, с чего начать?</h2><p class="muted small">Спроси помощника: он подскажет шаг, оформит отгул или доступ и передаст вопрос наставнику.</p><div class="quick-links"><button class="quick-link" data-act="go:chat">Задать вопрос помощнику <span>↗</span></button><button class="quick-link" data-act="newrequest">Оформить заявку <span>↗</span></button><button class="quick-link" data-act="go:requests">Проверить заявки <span>↗</span></button></div></section></div><div class="spacer"></div>
- <div class="duo"><section class="panel"><div class="section-head"><h2>Уведомления</h2><span class="overline">Последние</span></div>${
-   state.notifs
-     .filter((n) => !/^ai\./.test(n.type))
-     .slice(0, 5)
-     .map(
-       (n) =>
-         `<div class="person-row"><span class="small">${esc(n.text)}</span><span class="tiny muted">${dm(n.created_at)}</span></div>`,
-     )
-     .join('') || '<div class="empty">Пока ничего нового.</div>'
- }</section>
- <section class="panel lime"><div class="overline">Твой наставник</div><h2 style="font-size:22px;letter-spacing:-.7px;margin:15px 0 7px">${esc(mentor)}</h2><p class="small">Помогает с первой задачей, обратной связью и ситуациями, которые нельзя решить по инструкции.</p><div class="divider"></div><div class="overline">Текущие цели</div>${gg.map((x) => `<div class="person-row"><div><strong class="small">${esc(x.title)}</strong><div class="tiny">${x.deadline ? 'До ' + esc(x.deadline) : ''}</div></div>${status(x.status)}</div>`).join('') || '<p class="tiny">Цели пока не назначены руководителем.</p>'}</section></div>`
+    title('Avito Start · Пульс', `Привет, ${firstName(p.name)}!`) +
+    `<section class="panel intro"><div class="section-head"><h2>Что такое Пульс</h2></div><p class="intro-text">Пульс — рабочее место стажёра Avito Start. Здесь твой маршрут адаптации, AI-помощник, который отвечает по базе знаний команды и оформляет заявки, и связь с наставником. Наставник и руководитель видят твой прогресс и заявки у себя — отдельно ничего докладывать не нужно.</p><div class="flow">${FLOW.map((f, i) => `<div class="flow-step"><b>${i + 1}</b><div><strong>${f[0]}</strong><span>${f[1]}</span></div></div>`).join('')}</div><div class="overline" style="margin:22px 0 10px">Разделы и как ими пользоваться</div><div class="guide">${GUIDE.map((g) => `<button class="guide-card" data-act="${g[0]}"><strong>${g[1]} <span>↗</span></strong><span>${g[2]}</span></button>`).join('')}</div></section><div class="spacer"></div>` +
+    `<section class="panel"><div class="section-head"><h2>Твоя команда</h2></div><div class="contacts">${CONTACTS.map(
+      ([k, r, d]) => {
+        const n = (c[k] && c[k].name) || (k === 'mentor' ? p.mentor : '—');
+        return `<div class="contact"><div class="avatar">${initials(n)}</div><div><div class="overline">${r}</div><strong>${esc(n)}</strong><p>${d}</p></div></div>`;
+      },
+    ).join('')}</div></section><div class="spacer"></div>` +
+    calendarHTML(internCal(), 'Календарь: задачи и уведомления') +
+    '<div class="spacer"></div>' +
+    digestPanel()
   );
 }
 /* ---------- проактивность: дайджест стажёру и повестка 1:1 от ИИ-крона ---------- */
@@ -579,9 +796,9 @@ const aiWhen = (n) => {
         .toLocaleString('ru-RU', { day: '2-digit', month: '2-digit', hour: '2-digit', minute: '2-digit' })
         .replace(',', ' в');
 };
-function aiCard(kind, title, n, empty, btnLabel, act) {
+function aiCard(kind, heading, n, empty, btnLabel, act) {
   const busy = state.aiBusy === kind;
-  return `<section class="panel aicard"><div class="section-head"><h2>${title}</h2><span class="overline">${n ? 'AI-buddy · ' + aiWhen(n) : 'ИИ-крон'}</span></div>${n ? `<div class="md">${md(n.text)}</div>` : `<p class="small muted" style="margin:0">${empty}</p>`}<div class="aicard-foot"><button class="btn light" data-act="${act}" ${busy ? 'disabled' : ''}>${busy ? 'Собираю…' : btnLabel}</button><span class="tiny muted">${kind === 'digest' ? 'Приходит каждое утро в 9:00 и при просрочке шагов' : 'Собирается по будням в 9:30 из вопросов, шагов и заявок за неделю'}</span></div></section><div class="spacer"></div>`;
+  return `<section class="panel aicard"><div class="section-head"><h2>${heading}</h2><span class="overline">${n ? 'AI-buddy · ' + aiWhen(n) : 'ИИ-крон'}</span></div>${n ? `<div class="md">${md(n.text)}</div>` : `<p class="small muted" style="margin:0">${empty}</p>`}<div class="aicard-foot"><button class="btn light" data-act="${act}" ${busy ? 'disabled' : ''}>${busy ? 'Собираю…' : btnLabel}</button></div></section><div class="spacer"></div>`;
 }
 function digestPanel() {
   const n = lastAI('ai.digest', 'ai.overdue');
@@ -625,69 +842,119 @@ async function aiPost(path, kind, okMsg) {
 function askStep(id) {
   const t = state.tasks.find((x) => x.id === id);
   if (!t) return;
-  const sub = t.desc && t.desc !== CAT[t.category] ? ` Подпункты: ${t.desc.slice(0, 400)}.` : '';
-  state.page = 'chat';
-  render();
+  const sub = t.subs.length ? ` Подпункты: ${t.subs.join(' · ').slice(0, 400)}.` : '';
+  setPage('chat');
   sendChat(
     `Что нужно сделать на шаге «${t.title}» (${t.phase})?${sub} Объясни по шагам: с чего начать, где найти материалы и кто поможет.`,
   );
 }
+function askDebts() {
+  const list = debts(state.focus);
+  if (!list.length) return;
+  setPage('chat');
+  sendChat(
+    `У меня долги по маршруту адаптации: ${list
+      .slice(0, 8)
+      .map((t) => `«${t.title}» (${t.phase})`)
+      .join(', ')}. С чего начать и как закрыть их быстрее?`,
+  );
+}
+
+/* ---------- маршрут: этапы-аккордеоны, как в Excel-чек-листе ---------- */
+function phaseOpen(w, id) {
+  const o = state.phaseOpen;
+  return o && o.id === id ? !!o.open[w] : w === currentPhase(id);
+}
+function togglePhase(w) {
+  const id = state.role === 'intern' ? state.focus : state.open;
+  if (!state.phaseOpen || state.phaseOpen.id !== id)
+    state.phaseOpen = { id, open: { [currentPhase(id)]: true } };
+  state.phaseOpen.open[w] = !state.phaseOpen.open[w];
+  render();
+}
+const subsHTML = (t) =>
+  t.subs.length ? `<ol class="subs">${t.subs.map((s) => `<li>${esc(s)}</li>`).join('')}</ol>` : '';
+const metaHTML = (t) =>
+  [CAT[t.category], t.byMentor ? 'от наставника' : '', t.goal ? `цель «${t.goal}»` : '']
+    .filter(Boolean)
+    .map(esc)
+    .join(' · ');
+const stepStatus = (t) => (isDebt(t) ? 'Долг' : TS[t.status]);
 function taskHTML(t) {
   const locked = t.status === 'confirmed' || t.status === 'done_by_intern';
-  return `<div class="taskrow"><input aria-label="Отметить ${esc(t.title)}" type="checkbox" data-task="${t.id}" ${locked ? 'checked disabled' : ''}><div><strong>${esc(t.title)}</strong><small>${esc(t.desc)}${t.byMentor ? ' · от наставника' : ''}</small><button type="button" class="askai" data-act="askstep:${t.id}" title="Открыть чат и спросить AI-buddy, что нужно сделать на этом шаге">Спросить AI, что тут сделать ↗</button></div>${status(t.status === 'pending' ? t.phase : TS[t.status])}</div>`;
+  return `<div class="taskrow"><input aria-label="Отметить ${esc(t.title)}" type="checkbox" data-task="${t.id}" ${locked ? 'checked disabled' : ''}><div><strong>${esc(t.title)}</strong>${subsHTML(t)}<small>${metaHTML(t)}</small><button type="button" class="askai" data-act="askstep:${t.id}" title="Открыть чат и спросить AI-buddy, что нужно сделать на этом шаге">Спросить AI, что тут сделать ↗</button></div>${status(stepStatus(t))}</div>`;
 }
-function phases(tt) {
-  return WHEN_ORDER.filter((w) => tt.some((t) => t.when === w)).map((w) => WHEN[w]);
+function stepRow(t) {
+  const can = state.role === 'mentor' && t.status === 'done_by_intern';
+  return `<div class="taskrow"><div class="stepicon">${t.done ? '✓' : t.status === 'done_by_intern' ? '◐' : '○'}</div><div><strong>${esc(t.title)}</strong>${subsHTML(t)}<small>${metaHTML(t)}</small></div><div class="action-row">${status(stepStatus(t))}${can ? `<button class="linkbutton" data-act="taskconfirm:${t.id}">Подтвердить</button><button class="linkbutton" data-act="taskreturn:${t.id}">Вернуть</button>` : ''}</div></div>`;
+}
+function routeHTML(id) {
+  const tt = tasks(id),
+    cur = currentPhase(id),
+    s = startOf(id),
+    list = WHEN_ORDER.filter((w) => tt.some((t) => t.when === w));
+  if (!list.length) return '<div class="empty">Маршрут пока пуст.</div>';
+  return list
+    .map((w) => {
+      const items = tt.filter((t) => t.when === w),
+        done = items.filter((t) => t.done).length,
+        late = items.filter(isDebt).length,
+        wait = state.role === 'intern' ? 0 : items.filter((t) => t.status === 'done_by_intern').length,
+        open = phaseOpen(w, id),
+        due = s && WHEN_DAYS[w] ? 'до ' + dm(dkey(addDays(s, WHEN_DAYS[w] - 1))) + ' · ' : '';
+      return `<div class="phase${open ? ' open' : ''}${w === cur ? ' current' : ''}"><button class="phase-head" data-act="phase:${w}" aria-expanded="${open}"><span class="phase-arrow">${open ? '−' : '+'}</span><span class="phase-name">${WHEN[w]}</span>${w === cur ? '<span class="tag blue">сейчас</span>' : ''}${late ? `<span class="tag orange">долгов: ${late}</span>` : ''}${wait ? `<span class="tag blue">ждут подтверждения: ${wait}</span>` : ''}<span class="phase-meta">${due}${done} из ${items.length}</span><span class="phase-bar"><i style="width:${Math.round((done / items.length) * 100)}%"></i></span></button>${open ? `<div class="tasklist">${items.map((t) => (state.role === 'intern' ? taskHTML(t) : stepRow(t))).join('')}</div>` : ''}</div>`;
+    })
+    .join('');
 }
 function onboarding() {
   const p = mine(),
-    tt = tasks(p.id);
+    tt = tasks(p.id),
+    late = debts(p.id);
   return (
-    title(
-      '02 / Траектория',
-      'Маршрут адаптации.',
-      'Обучающие пункты отмечаешь сам. Рабочие шаги и пункты от наставника после отметки ждут его подтверждения.',
-    ) +
-    `<section class="panel"><div class="section-head"><h2>${esc(p.name)} · ${pct(p.id)}%</h2><span class="overline">${tt.filter((t) => t.done).length} из ${tt.length}</span></div><div class="meter"><i style="width:${pct(p.id)}%"></i></div>${
-      phases(tt)
-        .map(
-          (phase) =>
-            `<div class="overline" style="margin-top:28px">${phase}</div><div class="tasklist">${tt
-              .filter((t) => t.phase === phase)
-              .map(taskHTML)
-              .join('')}</div>`,
-        )
-        .join('') || '<div class="empty">Маршрут пока пуст.</div>'
-    }</section>`
+    title('Стажёр', 'Маршрут адаптации') +
+    `<section class="panel"><div class="section-head"><h2>${pct(p.id)}% пройдено</h2><span class="overline">${tt.filter((t) => t.done).length} из ${tt.length} шагов</span></div><div class="meter"><i style="width:${pct(p.id)}%"></i></div></section><div class="spacer"></div>` +
+    (late.length
+      ? `<section class="panel debts"><div class="section-head"><h2>Долги с прошлых этапов · ${late.length}</h2>${btn('Спросить AI, как закрыть', 'askdebts', 'light')}</div><p class="debts-text">Срок этих шагов уже прошёл. Закрой их в первую очередь или обсуди с наставником на 1:1 — AI-buddy напоминает о них в утреннем дайджесте.</p><div class="tasklist">${late.map(taskHTML).join('')}</div></section><div class="spacer"></div>`
+      : '') +
+    `<section class="panel route">${routeHTML(p.id)}</section>`
   );
 }
+
+/* ---------- помощник: чат и четыре сценария ---------- */
+const SCENARIOS = [
+  [
+    'Оформить заявление',
+    'Отгул, отпуск или учёба',
+    'Помоги оформить заявление на отсутствие: отгул, отпуск или учёбу. Что от меня нужно?',
+  ],
+  ['Получить доступы', 'Что нужно по направлению', 'Какие доступы мне нужны и как их получить?'],
+  ['Что делать дальше', 'Следующий шаг маршрута', 'Что мне делать дальше?'],
+  ['Передать вопрос наставнику', 'Если ответа нет в базе', 'Хочу передать вопрос наставнику.'],
+];
 function chat() {
   if (state.role !== 'intern') return '';
-  const open = requests(state.focus).filter((x) => !['issued', 'rejected'].includes(x.raw)).length;
   return (
-    title(
-      '03 / Консультация',
-      'Сначала спроси.',
-      'Помощник отвечает по базе знаний со ссылкой на источник, а заявки готовит черновиком: отправляются они только после твоего подтверждения.',
-    ) +
-    `<div class="layout-chat"><section class="chat-window"><div class="chat-top"><strong style="font-size:12px">ПУЛЬС / Ассистент</strong><span class="tag green" id="aiBadge">AI-buddy</span></div><div class="chat-log" id="chatLog">${state.chat.map((m) => `<div class="bubble ${m.from}"><span class="sender">${m.from === 'user' ? 'Вы' : 'Пульс'}</span>${bubbleText(m)}${chatExtras(m)}</div>`).join('')}</div><div class="suggestions"><button data-ask="Какие доступы мне нужны?">Доступы</button><button data-ask="Что мне делать дальше?">Следующий шаг</button><button data-ask="Как оформить отгул?">Оформить отгул</button><button data-ask="Как меня будут оценивать?">Вопрос наставнику</button></div><form class="chat-compose" id="chatForm"><input id="chatInput" maxlength="600" placeholder="Например: хочу отгул 27 ноября" required autocomplete="off"><button class="btn" type="submit">Отправить ↗</button></form></section><aside class="side-info"><div class="kicker">Контекст ответа</div><h3 style="margin-top:10px">Только то, что относится к тебе</h3><div class="info-line"><b>Профиль</b>${esc(mine().track)} · ${esc(mine().team)}</div><div class="info-line"><b>Адаптация</b>${pct(state.focus)}% выполнено</div><div class="info-line"><b>Открытые заявки</b>${open}</div><p>Ответы основаны на тестовой базе знаний и не являются официальными инструкциями Авито.</p><div class="divider"></div>${btn('Перейти к заявкам ↗', 'go:requests', 'light')}</aside></div>`
+    title('Стажёр', 'Помощник') +
+    `<section class="chat-window"><div class="chat-top"><strong>AI-buddy</strong><span class="tag green" id="aiBadge">отвечает по базе знаний команды</span></div><div class="chat-log" id="chatLog">${state.chat.map((m) => `<div class="bubble ${m.from}"><span class="sender">${m.from === 'user' ? 'Вы' : 'AI-buddy'}</span>${bubbleText(m)}${chatExtras(m)}</div>`).join('')}</div><div class="scenarios">${SCENARIOS.map((s) => `<button data-ask="${esc(s[2])}"><strong>${s[0]}</strong><span>${s[1]}</span></button>`).join('')}</div><form class="chat-compose" id="chatForm"><input id="chatInput" maxlength="600" placeholder="Например: хочу отгул 27 ноября" required autocomplete="off"><button class="btn" type="submit">Отправить ↗</button></form></section>`
   );
 }
 function respond(q) {
   const a = q.toLowerCase(),
     next = tasks(state.focus).find((t) => !t.done);
   if (/доступ|jira|gitlab|confluence/.test(a))
-    return 'Помощник сейчас недоступен. Заявку на доступ можно создать в разделе «Мои заявки».';
+    return 'Помощник сейчас недоступен. Список доступов по направлению подскажет наставник — или повтори запрос чуть позже.';
   if (/следующ|задач|делать|этап/.test(a))
     return next
       ? `Твой следующий шаг: «${next.title}». Отметить его можно в «Маршруте адаптации».`
       : 'Все шаги выполнены.';
-  if (/отгул|отсут|отпуск/.test(a))
-    return 'Помощник сейчас недоступен. Отгул можно оформить в разделе «Мои заявки».';
+  if (/отгул|отсут|отпуск|заявлен/.test(a))
+    return 'Помощник сейчас недоступен, поэтому заявление оформить не получится. Повтори через пару минут или предупреди наставника.';
   return 'Помощник сейчас недоступен. Попробуй ещё раз чуть позже или задай вопрос наставнику на встрече 1:1.';
 }
+
+/* ---------- заявки ---------- */
 function reqRow(r, intern) {
-  return `<tr><td><strong>${esc(r.id)}</strong></td>${intern ? '' : `<td>${esc(person(r.person).name)}</td>`}<td>${esc(r.kind)}</td><td>${esc(r.created)}</td><td>${status(r.status)}${r.ticket ? `<div class="tiny muted">${esc(r.ticket)}</div>` : ''}</td><td><button class="linkbutton" data-act="request:${r.id}">Подробнее ↗</button></td></tr>`;
+  return `<tr class="clickrow" data-act="request:${r.id}"><td><strong>${esc(r.id)}</strong></td>${intern ? '' : `<td>${esc(person(r.person).name)}</td>`}<td>${esc(r.kind)}</td><td>${esc(r.created)}</td><td>${status(r.status)}${r.ticket ? `<div class="tiny muted">${esc(r.ticket)}</div>` : ''}</td></tr>`;
 }
 function requestPage() {
   const lead = state.role === 'lead',
@@ -696,47 +963,46 @@ function requestPage() {
     wait = pendingMine().length;
   let h =
     title(
-      '04 / Операции',
-      intern ? 'Мои заявки.' : lead ? 'Согласования.' : 'Запросы стажёров.',
-      intern
-        ? 'Заявки из чата и из этой формы. Путь: наставник подтверждает → руководитель согласует → система оформляет.'
-        : lead
-          ? 'Согласуй заявки, которые уже подтвердил наставник. Отказ — только с причиной.'
-          : 'Подтверди заявку и передай руководителю или верни стажёру с комментарием.',
+      intern ? 'Стажёр' : lead ? 'Руководитель' : 'Наставник',
+      intern ? 'Мои заявки' : lead ? 'Согласования' : 'Заявки стажёров',
     ) +
-    `<section class="panel"><div class="section-head"><h2>Реестр запросов</h2>${intern ? btn('+ Создать заявку', 'newrequest') : `<span class="stat-inline">${wait} ждут ${lead ? 'вашего согласования' : 'вашего решения'}</span>`}</div><div class="tablewrap"><table class="data-table"><thead><tr><th>Номер</th>${intern ? '' : '<th>Стажёр</th>'}<th>Тип запроса</th><th>Создана</th><th>Статус</th><th></th></tr></thead><tbody>${rows.map((r) => reqRow(r, intern)).join('') || `<tr><td colspan="6" class="empty">Заявок ещё нет</td></tr>`}</tbody></table></div></section>`;
+    `<section class="panel"><div class="section-head"><h2>${intern ? 'Заявки' : lead ? 'Ждут решения руководителя' : 'Подтверди и передай руководителю'}</h2>${intern ? '' : `<span class="stat-inline">${wait} ждут ${lead ? 'вашего согласования' : 'вашего решения'}</span>`}</div><div class="tablewrap"><table class="data-table"><thead><tr><th>Номер</th>${intern ? '' : '<th>Стажёр</th>'}<th>Тип запроса</th><th>Создана</th><th>Статус</th></tr></thead><tbody>${rows.map((r) => reqRow(r, intern)).join('') || `<tr><td colspan="5" class="empty">${intern ? 'Заявок ещё нет — их оформляет помощник.' : 'Заявок ещё нет'}</td></tr>`}</tbody></table></div></section>`;
   if (intern)
-    h += `<div class="spacer"></div><section class="panel"><div class="section-head"><h2>Вопросы наставнику</h2><span class="overline">${state.questions.length}</span></div>${state.questions.map((q) => `<div class="person-row"><div><strong class="small">${esc(q.text)}</strong><div class="tiny muted">${q.answer ? 'Ответ: ' + esc(q.answer) + (q.add_to_kb ? ' · добавлен в базу знаний команды' : '') : 'Ждёт ответа наставника'}</div></div>${status(q.answer ? 'Выполнено' : 'У наставника')}</div>`).join('') || '<div class="empty">Вопросов пока нет. Помощник предложит передать вопрос наставнику, если не найдёт ответ сам.</div>'}</section>`;
+    h += `<div class="spacer"></div><section class="panel"><div class="section-head"><h2>Вопросы наставнику</h2><span class="overline">${state.questions.length}</span></div>${state.questions.map((q) => `<div class="person-row"><div><strong class="small">${esc(q.text)}</strong><div class="tiny muted">${q.answer ? 'Ответ: ' + esc(q.answer) + (q.add_to_kb ? ' · добавлен в базу знаний команды' : '') : 'Ждёт ответа наставника'}</div></div>${status(q.answer ? 'Выполнено' : 'У наставника')}</div>`).join('') || '<div class="empty">Вопросов пока нет.</div>'}</section>`;
   return h;
 }
+
+/* ---------- наставник и руководитель: главная ---------- */
+function teamList(withMentor) {
+  return (
+    state.people
+      .map(
+        (p) =>
+          `<div class="person-row"><div><strong class="small">${esc(p.name)}</strong><div class="tiny muted">${esc(p.track)} · с ${p.start}${withMentor ? ' · наставник ' + esc(p.mentor) : ''}${debts(p.id).length ? ` · <span class="debt-text">долгов: ${debts(p.id).length}</span>` : ''}</div></div><div class="pct"><strong>${pct(p.id)}%</strong><div class="meter thin"><i style="width:${pct(p.id)}%"></i></div></div><button class="linkbutton" data-act="open:${p.id}">Открыть ↗</button></div>`,
+      )
+      .join('') || '<div class="empty">Стажёров пока нет.</div>'
+  );
+}
 function mentorHome() {
-  const open = pendingMine().length,
-    block = state.people.reduce((a, p) => a + left(p.id), 0),
-    avg = state.people.length
-      ? Math.round(state.people.reduce((a, p) => a + pct(p.id), 0) / state.people.length)
-      : 0,
-    toConfirm = state.tasks.filter((t) => t.status === 'done_by_intern').length,
-    qn = state.questions.filter((q) => !q.answer).length;
   return (
     title(
-      '01 / Наставник',
-      'Видеть, где нужна помощь.',
-      'Контроль первых недель без ручного сбора статусов. Не подменяет встречи, ревью и живое наставничество.',
+      `Наставник · ${esc((state.me || {}).team || '')}`,
+      `Здравствуйте, ${firstName((state.me || {}).name)}!`,
     ) +
-    `<div class="metrics">${met('В адаптации', state.people.length, 'Стажёров')}${met('Средний прогресс', avg + '%', 'По чек-листам')}${met('Заявки', open, 'Ждут подтверждения')}${met('Вопросы и шаги', qn + ' / ' + toConfirm, 'Без ответа / на подтверждение')}</div><div class="duo"><section class="panel"><div class="section-head"><h2>Траектории стажёров</h2>${btn('Открыть список →', 'go:people', 'light')}</div>${state.people.map((p) => `<div class="person-row"><div><strong class="small">${esc(p.name)}</strong><div class="tiny muted">${esc(p.track)} · с ${p.start} · осталось ${left(p.id)}</div></div><div style="min-width:120px;text-align:right"><strong>${pct(p.id)}%</strong><div class="meter" style="margin:5px 0;height:5px"><i style="width:${pct(p.id)}%"></i></div></div><button class="linkbutton" data-act="focus:${p.id}">Открыть ↗</button></div>`).join('')}</section><section class="panel dark"><div class="kicker">Работа наставника</div><h2 style="font-size:23px;letter-spacing:-.8px;margin:16px 0 10px">Помогай там, где это важно.</h2><p class="small muted">Подтверждай заявки, отвечай на вопросы, которые помощник не закрыл сам, и проверяй рабочие шаги.</p><div class="quick-links"><button data-act="go:requests" class="quick-link">Разобрать заявки (${open}) <span>↗</span></button><button data-act="go:questions" class="quick-link">Ответить на вопросы (${qn}) <span>↗</span></button><button data-act="go:onboard" class="quick-link">Проверить этапы (${toConfirm}) <span>↗</span></button><button data-act="go:notes" class="quick-link">Добавить заметку 1:1 <span>↗</span></button></div></section></div><div class="spacer"></div>${agendaPanel()}<section class="panel"><div class="section-head"><h2>База знаний команды</h2><span class="overline">Ответы наставника</span></div><div class="kbstats"><div><strong>${state.questions.filter((q) => q.add_to_kb).length}</strong><span>ответов добавлено в базу</span></div><div><strong>${state.kbFound}</strong><span>раз AI-buddy нашёл их для стажёров</span></div></div><p class="small muted" style="margin:10px 0 0">Каждый такой раз — вопрос, который не пришлось задавать наставнику повторно.</p></section><div class="spacer"></div>${activity()}`
+    `<div class="duo"><section class="panel"><div class="section-head"><h2>Траектории стажёров</h2>${btn('Все стажёры →', 'go:people', 'light')}</div>${teamList(false)}</section>${activity()}</div><div class="spacer"></div>` +
+    calendarHTML(staffCal(), 'Календарь встреч') +
+    '<div class="spacer"></div>' +
+    agendaPanel()
   );
 }
 function leadHome() {
-  const avg = state.people.length
-    ? Math.round(state.people.reduce((a, p) => a + pct(p.id), 0) / state.people.length)
-    : 0;
   return (
     title(
-      '01 / Руководитель',
-      'Адаптация под контролем.',
-      'Ожидания, динамика команды и решения по запросам — в одном месте, без отдельного интерфейса для каждого процесса.',
+      `Руководитель · ${esc((state.me || {}).team || '')}`,
+      `Здравствуйте, ${firstName((state.me || {}).name)}!`,
     ) +
-    `<div class="metrics">${met('Стажёров', state.people.length, 'Команда')}${met('Средний прогресс', avg + '%', 'Адаптация')}${met('На согласовании', pendingMine().length, 'Подтверждены наставником')}${met('Активных целей', state.goals.filter((x) => x.raw !== 'achieved').length, 'Ожидания команды')}</div><div class="duo"><section class="panel"><div class="section-head"><h2>Состояние команды</h2>${btn('Все стажёры →', 'go:people', 'light')}</div>${state.people.map((p) => `<div class="person-row"><div><strong class="small">${esc(p.name)}</strong><div class="tiny muted">${esc(p.track)} · ${p.start} · наставник ${esc(p.mentor)}</div></div><strong>${pct(p.id)}%</strong><button class="linkbutton" data-act="focus:${p.id}">Карточка ↗</button></div>`).join('')}</section><section class="panel lime"><div class="overline">Управленческое действие</div><h2 style="font-size:25px;margin:17px 0 8px;letter-spacing:-1px">Согласуй цели.<br>Убери блокеры.</h2><p class="small">Зафиксируй ожидаемые результаты первых недель и принимай решения по запросам, которые требуют руководителя.</p><div class="quick-links" style="margin-top:13px"><button class="quick-link" style="color:#27311f;border-color:#b0c8a8" data-act="go:goals">Перейти к целям <span>↗</span></button><button class="quick-link" style="color:#27311f;border-color:#b0c8a8" data-act="go:requests">Открыть согласования (${pendingMine().length}) <span>↗</span></button></div></section></div><div class="spacer"></div>${activity()}`
+    calendarHTML(staffCal(), 'Календарь: встречи, сроки целей, отсутствия') +
+    `<div class="spacer"></div><div class="duo"><section class="panel"><div class="section-head"><h2>Стажёры и наставники</h2>${btn('Вся команда →', 'go:people', 'light')}</div>${teamList(true)}</section>${activity()}</div>`
   );
 }
 function activity() {
@@ -750,124 +1016,148 @@ function activity() {
       .join('') || '<div class="empty">Событий пока нет.</div>'
   }</section>`;
 }
+
+/* ---------- стажёры / команда: карточки, по «Открыть» — шаги и цели здесь же ---------- */
 function peopleView() {
+  const mentor = state.role === 'mentor',
+    open = state.people.find((p) => p.id === state.open);
   return (
-    title(
-      '02 / Люди',
-      'Контекст каждого.',
-      'Здесь наставник видит подробные шаги, а руководитель — прогресс и согласованные цели.',
-    ) +
-    `<div class="people-overview">${state.people.map((p) => `<div class="student-card"><div class="overline">${esc(p.track)} / ${esc(p.team)}</div><h2 style="margin:12px 0 4px;font-size:21px;letter-spacing:-.5px">${esc(p.name)}</h2><p>Старт ${p.start} · Наставник ${esc(p.mentor)}</p><div class="row"><span class="tiny muted">Пройдено</span><strong>${pct(p.id)}%</strong></div><div class="progress"><i style="width:${pct(p.id)}%"></i></div><div class="row"><span class="tiny muted">${left(p.id)} шагов осталось · ${requests(p.id).length} заявок · ${goals(p.id).length} целей</span>${state.role === 'mentor' ? `<button data-act="focus:${p.id}">Открыть →</button>` : ''}</div></div>`).join('')}</div>`
+    title(mentor ? 'Наставник' : 'Руководитель', mentor ? 'Стажёры' : 'Команда') +
+    `<div class="people-overview">${state.people
+      .map(
+        (p) =>
+          `<div class="student-card${open && open.id === p.id ? ' active' : ''}"><div class="overline">${esc(p.track)} / ${esc(p.team)}</div><h2>${esc(p.name)}</h2><p>Старт ${p.start} · Наставник ${esc(p.mentor)}</p><div class="row"><span class="tiny muted">Пройдено</span><strong>${pct(p.id)}%</strong></div><div class="progress"><i style="width:${pct(p.id)}%"></i></div><div class="row"><span class="tiny muted">${left(p.id)} шагов осталось · ${debts(p.id).length} долгов · ${goals(p.id).length} целей</span><button data-act="open:${p.id}">${open && open.id === p.id ? 'Свернуть ↑' : 'Открыть ↓'}</button></div></div>`,
+      )
+      .join('')}</div>${open ? '<div class="spacer"></div>' + traineeDetail(open) : ''}`
   );
 }
+function traineeDetail(p) {
+  const mentor = state.role === 'mentor',
+    gg = goals(p.id),
+    linked = (g) => tasks(p.id).filter((t) => t.goal === g.title);
+  return `<section class="panel detail" id="detail"><div class="section-head"><h2>${esc(p.name)} · ${pct(p.id)}%</h2><div class="action-row">${mentor ? btn('+ Назначить шаг', 'newtask') : btn('+ Цель', 'newgoal', 'light')}</div></div><div class="overline">Цели от руководителя</div>${
+    gg
+      .map(
+        (g) =>
+          `<div class="goalrow"><div><strong>${esc(g.title)}</strong><div class="tiny muted">${g.period ? 'Период ' + esc(g.period) : g.deadline ? 'До ' + esc(g.deadline) : ''}${g.criteria ? ' · ' + esc(g.criteria) : ''}</div>${
+            linked(g).length
+              ? `<div class="goal-tasks">${linked(g)
+                  .map(
+                    (t) =>
+                      `<span class="${t.done ? 'done' : ''}">${t.done ? '✓' : '○'} ${esc(t.title)}</span>`,
+                  )
+                  .join('')}</div>`
+              : mentor
+                ? '<div class="tiny muted">Задач к цели пока нет — разбей её на шаги.</div>'
+                : ''
+          }</div><div class="action-row">${status(g.status)}${mentor ? `<button class="linkbutton" data-act="goaltask:${g.id}">+ Задача к цели</button>` : ''}</div></div>`,
+      )
+      .join('') || '<div class="empty">Целей пока нет.</div>'
+  }<div class="overline" style="margin-top:24px">Маршрут адаптации</div><div class="route">${routeHTML(p.id)}</div></section>`;
+}
+
+/* ---------- профиль: личный кабинет со статистикой ---------- */
+function profileView() {
+  const me = state.me || {},
+    role = state.role;
+  const head = `<section class="panel profile-head"><div class="avatar big">${initials(me.name)}</div><div><h2>${esc(me.name || '—')}</h2><div class="muted">${esc($('job').textContent)}</div></div></section><div class="spacer"></div>`;
+  if (role === 'intern') {
+    const p = mine(),
+      tt = tasks(p.id),
+      req = requests(p.id),
+      gg = goals(p.id),
+      s = startOf(p.id),
+      day = s ? Math.max(1, daysSince(s) + 1) : 0,
+      qa = state.questions.filter((q) => q.answer).length;
+    return (
+      title('Личный кабинет', 'Профиль') +
+      head.replace(
+        '</div></section>',
+        `<div class="tiny muted">Старт ${p.start}${day ? ' · день ' + day + ' стажировки' : ''} · наставник ${esc(p.mentor)}</div></div></section>`,
+      ) +
+      `<div class="metrics six">${met('Прогресс', pct(p.id) + '%', 'Подтверждено шагов')}${met('Шаги', tt.filter((t) => t.done).length + '/' + tt.length, 'Выполнено')}${met('Долги', debts(p.id).length, 'Просрочено')}${met('Заявки', req.filter((r) => !['issued', 'rejected'].includes(r.raw)).length + '/' + req.length, 'В работе / всего')}${met('Вопросы', qa + '/' + state.questions.length, 'С ответом / всего')}${met('Цели', gg.filter((x) => x.raw === 'achieved').length + '/' + gg.length, 'Выполнено')}</div>` +
+      `<div class="duo"><section class="panel"><div class="section-head"><h2>Прогресс по этапам</h2></div>${WHEN_ORDER.filter(
+        (w) => tt.some((t) => t.when === w),
+      )
+        .map((w) => {
+          const it = tt.filter((t) => t.when === w),
+            d = it.filter((t) => t.done).length;
+          return `<div class="barrow"><span>${WHEN[w]}</span><div class="meter thin"><i style="width:${Math.round((d / it.length) * 100)}%"></i></div><b>${d}/${it.length}</b></div>`;
+        })
+        .join(
+          '',
+        )}</section><section class="panel"><div class="section-head"><h2>Цели</h2></div>${gg.map((g) => `<div class="person-row"><div><strong class="small">${esc(g.title)}</strong><div class="tiny muted">${g.period ? esc(g.period) : g.deadline ? 'До ' + esc(g.deadline) : ''}</div></div>${status(g.status)}</div>`).join('') || '<div class="empty">Цели пока не назначены.</div>'}</section></div>`
+    );
+  }
+  const pp = state.people,
+    avg = pp.length ? Math.round(pp.reduce((a, p) => a + pct(p.id), 0) / pp.length) : 0,
+    late = pp.reduce((a, p) => a + debts(p.id).length, 0),
+    toConfirm = state.tasks.filter((t) => t.status === 'done_by_intern').length,
+    qn = state.questions.filter((q) => !q.answer).length;
+  return (
+    title('Личный кабинет', 'Профиль') +
+    head +
+    `<div class="metrics six">${met('Стажёров', pp.length, role === 'mentor' ? 'Под наставничеством' : 'В команде')}${met('Средний прогресс', avg + '%', 'По чек-листам')}${met('Долги', late, 'Просроченных шагов')}${met(role === 'mentor' ? 'На подтверждение' : 'На согласовании', role === 'mentor' ? toConfirm : pendingMine().length, role === 'mentor' ? 'Шагов стажёров' : 'Заявок')}${met(role === 'mentor' ? 'Вопросы' : 'Цели', role === 'mentor' ? qn : state.goals.filter((g) => g.raw !== 'achieved').length, role === 'mentor' ? 'Без ответа' : 'Активных')}${met('Встречи', state.meetings.length, 'Всего')}</div>` +
+    `<section class="panel"><div class="section-head"><h2>Статистика по стажёрам</h2></div><div class="tablewrap"><table class="data-table"><thead><tr><th>Стажёр</th><th>Направление</th>${role === 'lead' ? '<th>Наставник</th>' : ''}<th>Прогресс</th><th>Шаги</th><th>Долги</th><th>Заявки в работе</th><th>Цели</th></tr></thead><tbody>${pp
+      .map(
+        (p) =>
+          `<tr class="clickrow" data-act="open:${p.id}"><td><strong>${esc(p.name)}</strong></td><td>${esc(p.track)}</td>${role === 'lead' ? `<td>${esc(p.mentor)}</td>` : ''}<td>${pct(p.id)}%</td><td>${tasks(p.id).filter((t) => t.done).length}/${tasks(p.id).length || p.total || 0}</td><td>${debts(p.id).length}</td><td>${requests(p.id).filter((r) => !['issued', 'rejected'].includes(r.raw)).length}</td><td>${goals(p.id).filter((g) => g.raw === 'achieved').length}/${goals(p.id).length}</td></tr>`,
+      )
+      .join('')}</tbody></table></div></section>` +
+    (role === 'mentor'
+      ? `<div class="spacer"></div><section class="panel"><div class="section-head"><h2>База знаний команды</h2><span class="overline">Ответы наставника</span></div><div class="kbstats"><div><strong>${state.questions.filter((q) => q.add_to_kb).length}</strong><span>ответов добавлено в базу</span></div><div><strong>${state.kbFound}</strong><span>раз AI-buddy нашёл их для стажёров</span></div></div></section>`
+      : '')
+  );
+}
+
 function personSelect(p) {
   return `<select id="personSelect">${state.people.map((x) => `<option value="${x.id}" ${x.id === p.id ? 'selected' : ''}>${esc(x.name)}</option>`).join('')}</select>`;
-}
-function mentorOnboard() {
-  const p = mine(),
-    tt = tasks(p.id);
-  return (
-    title(
-      '03 / Контроль этапов',
-      'Маршрут и блокеры.',
-      'Выбери стажёра, подтверди выполненные шаги или верни их на доработку, назначь новый шаг.',
-    ) +
-    `<div class="filterrow">${personSelect(p)}${state.role === 'mentor' ? btn('+ Назначить шаг', 'newtask') : ''}</div><section class="panel"><div class="section-head"><h2>${esc(p.name)}</h2><span class="overline">${pct(p.id)}% завершено</span></div><div class="meter"><i style="width:${pct(p.id)}%"></i></div>${
-      phases(tt)
-        .map(
-          (phase) =>
-            `<div class="overline" style="margin-top:22px">${phase}</div>${tt
-              .filter((t) => t.phase === phase)
-              .map(
-                (x) =>
-                  `<div class="taskrow"><div style="font-size:17px">${x.done ? '✓' : x.status === 'done_by_intern' ? '◐' : '○'}</div><div><strong>${esc(x.title)}</strong><small>${esc(x.desc)}${x.byMentor ? ' · назначен наставником' : ''}</small></div><div class="action-row">${status(TS[x.status])} ${state.role === 'mentor' && x.status === 'done_by_intern' ? `<button class="linkbutton" data-act="taskconfirm:${x.id}">Подтвердить</button> <button class="linkbutton" data-act="taskreturn:${x.id}">Вернуть</button>` : ''}</div></div>`,
-              )
-              .join('')}`,
-        )
-        .join('') || '<div class="empty">Шагов нет.</div>'
-    }</section>`
-  );
 }
 function questionsView() {
   const qs = state.questions.slice().sort((a, b) => !!a.answer - !!b.answer);
   return (
-    title(
-      '05 / Вопросы',
-      'То, что не закрыл помощник.',
-      'Сюда приходят вопросы, которые стажёр передал через AI-buddy: с контекстом и тем, что помощник уже ответил.',
-    ) +
+    title('Наставник', 'Вопросы стажёров') +
     `<section class="panel">${qs.map((q) => `<div class="person-row" style="display:block"><div class="overline">${esc(nameOf(q.intern_id))} · ${dm(q.created_at)}</div><p class="small" style="margin:8px 0 4px"><strong>${esc(q.text)}</strong></p>${q.context ? `<p class="tiny muted" style="margin:0 0 8px">Контекст: ${esc(q.context)}</p>` : ''}${q.answer ? `<div class="notice">Ответ: ${esc(q.answer)}</div><div style="margin-top:8px">${q.add_to_kb ? '<span class="tag green">В базе знаний команды</span>' : '<span class="tag">Только стажёру</span>'}</div>` : `<div class="field"><label for="ans-${q.id}">Ответ стажёру</label><textarea id="ans-${q.id}" maxlength="1000" placeholder="Ответ придёт стажёру уведомлением"></textarea></div><label class="kbchk" for="kb-${q.id}"><input type="checkbox" id="kb-${q.id}" checked><span><b>Добавить ответ в базу знаний команды</b><small>Следующий стажёр получит этот ответ сразу от AI-buddy, без повторного вопроса. Сними галочку, если ответ личный.</small></span></label><div style="margin-top:10px">${btn('Ответить', 'answer:' + q.id)}</div>`}</div>`).join('') || '<div class="empty">Вопросов пока нет.</div>'}</section>`
   );
 }
+const MTYPE = {
+  one_on_one: 'Встреча 1:1',
+  feedback: 'Обратная связь',
+  goals: 'Обсуждение целей',
+  equator: 'Экватор',
+};
 function notes() {
-  const pp = mine(),
+  const mentor = state.role === 'mentor',
+    pp = mine(),
     mm = state.meetings
       .filter((m) => m.participant_id === pp.id)
       .sort((a, b) => (a.starts_at < b.starts_at ? 1 : -1));
   return (
-    title(
-      '06 / Работа с наставником',
-      'Разговоры в контексте.',
-      'Каждая запись создаёт встречу 1:1 в бэкенде и прикрепляет к ней заметку. Решения руководителя хранятся отдельно.',
-    ) +
-    `<div class="filterrow">${personSelect(pp)}${btn('+ Добавить запись 1:1', 'newnote')}</div><section class="panel"><h2 style="font-size:17px">Встречи с ${esc(pp.name)}</h2>${mm.map((m) => `<div class="person-row"><div><span class="overline">${esc(m.title)} / ${dmy(m.starts_at)}</span><p class="small">${esc(state.noteCache[m.id] || 'Заметка сохранена в бэкенде.')}</p></div></div>`).join('') || '<div class="empty">Встреч ещё нет</div>'}</section>`
+    title(mentor ? 'Наставник' : 'Руководитель', 'Встречи') +
+    `<div class="filterrow">${personSelect(pp)}${btn('+ Назначить встречу', 'newmeeting', mentor ? 'light' : '')}${mentor ? btn('+ Добавить запись 1:1', 'newnote') : ''}</div><section class="panel"><h2 style="font-size:17px">Встречи с ${esc(pp.name)}</h2>${
+      mm
+        .map((m) => {
+          const d = parseDT(m.starts_at),
+            future = d && d > now();
+          return `<div class="person-row"><div><span class="overline">${esc(m.title)} / ${d ? dmy(dkey(d)) + ' ' + hm(d) : ''}${future ? ' · запланирована' : ''}</span><p class="small">${esc(state.noteCache[m.id] || (future ? 'Встреча в календаре' : mentor ? 'Заметка сохранена в бэкенде.' : 'Организатор: ' + nameOf(m.organizer_id)))}</p></div></div>`;
+        })
+        .join('') || '<div class="empty">Встреч ещё нет</div>'
+    }</section>`
   );
 }
 function goalsView() {
   return (
-    title(
-      '03 / Ожидания',
-      'Результат, а не формальность.',
-      'Управляй целями адаптации: формулируй ожидаемый результат, назначай срок и отслеживай выполнение.',
-    ) +
-    `<div class="section-head"><h2>Цели стажёров</h2>${btn('+ Назначить цель', 'newgoal')}</div><div class="board">${GORDER.map(
+    title('Руководитель', 'Цели') +
+    `<div class="section-head"><h2>Цели стажёров на период</h2>${btn('+ Поставить цель', 'newgoal')}</div><p class="small muted" style="margin-top:-6px">Руководитель ставит общую цель на промежуток времени, наставник разбивает её на конкретные шаги в маршруте стажёра.</p><div class="board">${GORDER.map(
       (s, i) =>
         `<div class="board-col"><h3>${GS[s]} · ${state.goals.filter((x) => x.raw === s).length}</h3>${state.goals
           .filter((x) => x.raw === s)
-          .map(
-            (g) =>
-              `<div class="ticket"><strong>${esc(g.title)}</strong><p>${esc(person(g.person).name)}${g.deadline ? ' · до ' + esc(g.deadline) : ''}</p><div class="mini">${i > 0 ? `<button data-act="goal:${g.id}:prev">← ${GS[GORDER[i - 1]]}</button>` : ''}${i < 2 ? `<button data-act="goal:${g.id}:next">${GS[GORDER[i + 1]]} →</button>` : ''}</div></div>`,
-          )
+          .map((g) => {
+            const n = tasks(g.person).filter((t) => t.goal === g.title);
+            return `<div class="ticket"><strong>${esc(g.title)}</strong><p>${esc(person(g.person).name)}${g.period ? ' · ' + esc(g.period) : g.deadline ? ' · до ' + esc(g.deadline) : ''}</p>${n.length ? `<p>Шагов от наставника: ${n.filter((t) => t.done).length}/${n.length}</p>` : ''}<div class="mini">${i > 0 ? `<button data-act="goal:${g.id}:prev">← ${GS[GORDER[i - 1]]}</button>` : ''}${i < 2 ? `<button data-act="goal:${g.id}:next">${GS[GORDER[i + 1]]} →</button>` : ''}</div></div>`;
+          })
           .join('')}</div>`,
     ).join('')}</div>`
-  );
-}
-function knowledge() {
-  const cards = [
-    [
-      '01',
-      'Доступы и инструменты',
-      'Какие доступы нужны твоему направлению и кто их согласует. Помощник покажет список и подготовит заявку.',
-      'go:chat',
-    ],
-    [
-      '02',
-      'Отсутствия',
-      'Отгул, отпуск, учёба: сроки подачи и путь согласования. Заявку можно оформить в чате.',
-      'go:chat',
-    ],
-    ['03', 'Первая неделя', 'Знакомство, доступы, локальная среда и первая небольшая задача.', 'go:onboard'],
-    [
-      '04',
-      'Работа с наставником',
-      'Встречи 1:1, обратная связь, вопросы по задачам и когда идти к наставнику.',
-      'go:chat',
-    ],
-    ['05', 'Цели адаптации', 'Ожидаемые результаты и критерии завершения первых этапов.', 'go:home'],
-    [
-      '06',
-      'Права и безопасность',
-      'Права проверяет бэкенд: каждая роль видит только своё, помощник не обходит ограничения.',
-      'go:home',
-    ],
-  ];
-  return (
-    title(
-      '05 / База знаний',
-      'Знание — в действии.',
-      'Компактная библиотека демонстрационных инструкций. Источники не выдаются за официальные внутренние регламенты компании.',
-    ) +
-    `<div class="columns3">${cards.map((c) => `<article class="document-card"><div class="num">ПАМЯТКА / ${c[0]}</div><h3>${c[1]}</h3><p>${c[2]}</p><button class="linkbutton" data-act="${state.role === 'intern' ? c[3] : 'go:home'}">Перейти ↗</button></article>`).join('')}</div>`
   );
 }
 
@@ -884,14 +1174,6 @@ function closeModal() {
 const modalOpen = () => $('modal').classList.contains('open');
 function field(label, id, value = '', type = 'text') {
   return `<div class="field"><label for="${id}">${label}</label><input id="${id}" type="${type}" value="${esc(value)}"></div>`;
-}
-function newRequest() {
-  const acc = state.access.filter((a) => !a.requested);
-  modal(
-    'Новая заявка',
-    `<p class="small muted" style="margin-top:0">Заявка уйдёт наставнику, затем руководителю. Проще всего оформить её через помощника в чате.</p><div class="form-grid"><div class="field span2"><label for="rKind">Тип запроса</label><select id="rKind"><option value="abs:day_off">Отгул</option><option value="abs:vacation">Отпуск</option><option value="abs:study">Учёба</option>${acc.map((a) => `<option value="acc:${esc(a.system)}:${esc(a.level)}">Доступ: ${esc(sysName(a.system))} (${LEVEL[a.level] || a.level}) · согласует ${esc(APPROVER[a.approver] || a.approver)}</option>`).join('')}</select></div>${field('Дата начала (для отсутствия)', 'rDate', '', 'date')}${field('Дата окончания', 'rDateTo', '', 'date')}<div class="field span2"><label for="rDetail">Комментарий</label><textarea id="rDetail" placeholder="Причина отсутствия или зачем нужен доступ" maxlength="300"></textarea></div></div>`,
-    `${btn('Отмена', 'close', 'light')}${btn('Отправить наставнику', 'submitrequest')}`,
-  );
 }
 function requestDetails(id) {
   const r = state.requests.find((x) => x.id === id);
@@ -911,14 +1193,15 @@ function requestDetails(id) {
       )
       .join(
         '',
-      )}</div>${role === 'lead' && r.raw === 'submitted' ? '<div class="notice" style="margin-top:14px">Заявку сначала подтверждает наставник.</div>' : ''}${canMentor || canLead ? `<div class="field"><label for="reqComment">${canMentor ? 'Комментарий (обязателен, если возвращаешь)' : 'Причина (обязательна при отклонении)'}</label><textarea id="reqComment" maxlength="240"></textarea></div>` : ''}`,
-    `${btn('Закрыть', 'close', 'light')}${canMentor ? btn('Вернуть стажёру', 'return:' + r.id, 'light') + btn('Подтвердить и передать руководителю', 'mconfirm:' + r.id) : ''}${canLead ? btn('Отклонить', 'reject:' + r.id, 'danger') + btn('Согласовать', 'approve:' + r.id) : ''}${canResubmit ? btn('Отправить снова', 'resubmit:' + r.id) : ''}`,
+      )}</div>${role === 'lead' && r.raw === 'submitted' ? '<div class="notice" style="margin-top:14px">Заявку сначала подтверждает наставник.</div>' : ''}${canMentor || canLead ? `<div class="field"><label for="reqComment">${canMentor ? 'Комментарий (обязателен, если возвращаешь)' : 'Причина отказа (обязательна при отклонении)'}</label><textarea id="reqComment" maxlength="240"></textarea></div>` : ''}`,
+    `${btn('Закрыть', 'close', 'light')}${canMentor ? btn('Вернуть стажёру', 'return:' + r.id, 'light') + btn('Подтвердить и передать руководителю', 'mconfirm:' + r.id) : ''}${canLead ? btn('Отклонить', 'reject:' + r.id, 'danger') + btn('Одобрить', 'approve:' + r.id) : ''}${canResubmit ? btn('Отправить снова', 'resubmit:' + r.id) : ''}`,
   );
 }
-function newTask() {
+function newTask(goalId = '') {
+  const gg = goals(state.open);
   modal(
-    'Назначить шаг',
-    `<p class="tiny muted">Шаг появится в маршруте ${esc(mine().name)}. После отметки стажёром его подтверждаешь ты.</p><div class="form-grid">${field('Название шага', 'tTitle')}<div class="field"><label for="tPhase">Этап</label><select id="tPhase">${WHEN_ORDER.map((w) => `<option value="${w}">${WHEN[w]}</option>`).join('')}</select></div><div class="field span2"><label for="tDesc">Пояснение (необязательно)</label><textarea id="tDesc" maxlength="200"></textarea></div></div>`,
+    goalId ? 'Задача к цели' : 'Назначить шаг',
+    `<p class="tiny muted">Шаг появится в маршруте ${esc(person(state.open).name)}. После отметки стажёром его подтверждаешь ты.</p><div class="form-grid">${field('Название шага', 'tTitle')}<div class="field"><label for="tPhase">Этап</label><select id="tPhase">${WHEN_ORDER.map((w) => `<option value="${w}" ${w === currentPhase(state.open) ? 'selected' : ''}>${WHEN[w]}</option>`).join('')}</select></div><div class="field span2"><label for="tGoal">Цель руководителя</label><select id="tGoal"><option value="">Без цели</option>${gg.map((g) => `<option value="${g.id}" ${g.id === goalId ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}</select></div><div class="field span2"><label for="tDesc">Пояснение (необязательно)</label><textarea id="tDesc" maxlength="200"></textarea></div></div>`,
     `${btn('Отмена', 'close', 'light')}${btn('Назначить', 'submittask')}`,
   );
 }
@@ -929,13 +1212,29 @@ function newNote() {
     `${btn('Отмена', 'close', 'light')}${btn('Сохранить запись', 'submitnote')}`,
   );
 }
+function newMeeting() {
+  const d = addDays(now(), 1);
+  modal(
+    'Назначить встречу',
+    `<div class="form-grid"><div class="field span2"><label for="mPerson">Стажёр</label><select id="mPerson">${state.people.map((p) => `<option value="${p.id}" ${p.id === state.focus ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div><div class="field"><label for="mType">Формат</label><select id="mType">${Object.entries(
+      MTYPE,
+    )
+      .map(([k, v]) => `<option value="${k}">${v}</option>`)
+      .join(
+        '',
+      )}</select></div>${field('Тема (необязательно)', 'mTitle')}${field('Дата', 'mDate', dkey(d), 'date')}${field('Время', 'mTime', '11:00', 'time')}</div>`,
+    `${btn('Отмена', 'close', 'light')}${btn('Назначить', 'submitmeeting')}`,
+  );
+}
 function newGoal() {
+  const s = now();
   modal(
     'Новая цель',
-    `<div class="form-grid"><div class="field span2"><label for="gPerson">Стажёр</label><select id="gPerson">${state.people.map((p) => `<option value="${p.id}">${esc(p.name)}</option>`).join('')}</select></div><div class="field span2">${field('Ожидаемый результат', 'gTitle')}</div>${field('Дедлайн', 'gDate', '', 'date')}</div>`,
+    `<p class="tiny muted">Общая цель на период. Наставник разобьёт её на конкретные шаги в маршруте стажёра.</p><div class="form-grid"><div class="field span2"><label for="gPerson">Стажёр</label><select id="gPerson">${state.people.map((p) => `<option value="${p.id}" ${p.id === state.open ? 'selected' : ''}>${esc(p.name)}</option>`).join('')}</select></div><div class="field span2">${field('Ожидаемый результат', 'gTitle')}</div>${field('Начало периода', 'gFrom', dkey(s), 'date')}${field('Конец периода', 'gDate', '', 'date')}<div class="field span2"><label for="gCrit">Критерии (необязательно)</label><textarea id="gCrit" maxlength="300" placeholder="Как поймём, что цель достигнута"></textarea></div></div>`,
     `${btn('Отмена', 'close', 'light')}${btn('Создать цель', 'submitgoal')}`,
   );
 }
+
 let toastTimer;
 function toast(m) {
   const t = $('toast');
@@ -965,26 +1264,43 @@ function act(a) {
     return;
   }
   if (a.startsWith('go:')) {
-    state.page = a.split(':')[1];
+    setPage(a.split(':')[1]);
+    return;
+  }
+  const [k, id, dir] = a.split(':');
+  if (k === 'open') {
+    // «Открыть» стажёра: карточка раскрывается на вкладке «Стажёры»/«Команда»
+    const same = state.page === 'people' && state.open === id;
+    state.open = same ? null : id;
+    state.focus = id;
+    state.phaseOpen = null;
+    setPage('people');
+    if (!same) document.getElementById('detail')?.scrollIntoView?.({ block: 'start' });
+    return;
+  }
+  if (k === 'phase') return togglePhase(id);
+  if (k === 'day') {
+    state.calDay = id && state.calDay !== id ? id : null;
     render();
     return;
   }
-  if (a.startsWith('focus:')) {
-    state.focus = a.split(':')[1];
-    state.page = state.role === 'mentor' ? 'onboard' : 'people';
+  if (k === 'cal') {
+    state.calMonth = (state.calMonth || 0) + Number(id);
+    state.calDay = null;
     render();
     return;
   }
-  if (a === 'newrequest') {
-    if (state.role !== 'intern') {
-      toast('Создавать заявки может стажёр');
-      return;
-    }
-    newRequest();
-    return;
-  }
+  if (a === 'askdebts') return askDebts();
   if (a === 'newtask' && state.role === 'mentor') {
     newTask();
+    return;
+  }
+  if (k === 'goaltask' && state.role === 'mentor') {
+    newTask(id);
+    return;
+  }
+  if (a === 'newmeeting' && state.role !== 'intern') {
+    newMeeting();
     return;
   }
   if (a === 'newnote' && state.role === 'mentor') {
@@ -995,7 +1311,6 @@ function act(a) {
     newGoal();
     return;
   }
-  const [k, id, dir] = a.split(':');
   if (k === 'request') {
     requestDetails(id);
     return;
@@ -1029,54 +1344,21 @@ function act(a) {
   }
   if (k === 'resubmit')
     return run(() => api(`/${typeOf(id)}/${id}/submit`, 'POST'), 'Заявка отправлена снова');
-  if (a === 'submitrequest' && state.role === 'intern') {
-    const kind = $('rKind').value,
-      from = $('rDate').value,
-      to = $('rDateTo').value || from,
-      detail = val('rDetail');
-    if (kind.startsWith('abs:')) {
-      if (!from) {
-        toast('Укажи дату');
-        return;
-      }
-      if (to < from) {
-        toast('Дата окончания раньше начала');
-        return;
-      }
-      return run(async () => {
-        const d = await api('/absences/draft', 'POST', {
-          kind: kind.split(':')[1],
-          date_from: from,
-          date_to: to,
-          comment: detail,
-        });
-        await api('/absences/' + d.id + '/submit', 'POST');
-      }, 'Заявка отправлена наставнику');
-    }
-    const [, system, level] = kind.split(':');
-    return run(async () => {
-      const d = await api('/access-requests/draft', 'POST', {
-        system,
-        level,
-        reason: detail || 'Нужно для задач стажировки',
-      });
-      await api('/access-requests/' + d.id + '/submit', 'POST');
-    }, 'Заявка отправлена наставнику');
-  }
   if (a === 'submittask' && state.role === 'mentor') {
     const t = val('tTitle'),
-      d = val('tDesc');
+      d = val('tDesc'),
+      g = state.goals.find((x) => x.id === $('tGoal').value);
     if (!t) {
       toast('Заполни название шага');
       return;
     }
     return run(
       () =>
-        api('/mentor/trainees/' + state.focus + '/tasks', 'POST', {
-          title: d ? `${t}: ${d}` : t,
+        api('/mentor/trainees/' + state.open + '/tasks', 'POST', {
+          title: (d ? `${t}: ${d}` : t) + (g ? ` (цель: ${g.title})` : ''),
           when: $('tPhase').value,
         }),
-      'Шаг назначен',
+      g ? 'Задача к цели добавлена в маршрут' : 'Шаг назначен',
     );
   }
   if (a === 'submitnote' && state.role === 'mentor') {
@@ -1096,16 +1378,48 @@ function act(a) {
       state.noteCache[m.id] = t;
     }, 'Заметка сохранена');
   }
-  if (a === 'submitgoal' && state.role === 'lead') {
-    const t = val('gTitle'),
-      d = $('gDate').value;
-    if (!t || !d) {
-      toast('Заполни цель и срок');
+  if (a === 'submitmeeting' && state.role !== 'intern') {
+    const date = $('mDate').value,
+      time = $('mTime').value || '11:00',
+      type = $('mType').value,
+      at = parseDT(`${date}T${time}:00`);
+    if (!at) {
+      toast('Укажи дату встречи');
       return;
     }
     return run(
-      () => api('/goals', 'POST', { intern_id: $('gPerson').value, title: t, deadline: d }),
-      'Цель добавлена',
+      () =>
+        api('/meetings', 'POST', {
+          title: val('mTitle') || MTYPE[type],
+          type,
+          participant_id: $('mPerson').value,
+          starts_at: at.toISOString().replace(/\.\d+Z$/, 'Z'),
+        }),
+      'Встреча назначена — она появится в календаре',
+    );
+  }
+  if (a === 'submitgoal' && state.role === 'lead') {
+    const t = val('gTitle'),
+      from = $('gFrom').value,
+      d = $('gDate').value,
+      crit = val('gCrit');
+    if (!t || !d) {
+      toast('Заполни цель и конец периода');
+      return;
+    }
+    if (from && d < from) {
+      toast('Период заканчивается раньше, чем начинается');
+      return;
+    }
+    return run(
+      () =>
+        api('/goals', 'POST', {
+          intern_id: $('gPerson').value,
+          title: t,
+          deadline: d,
+          description: (from ? `Период: ${from} — ${d}. ` : '') + crit,
+        }),
+      'Цель поставлена',
     );
   }
   if (k === 'taskconfirm')
@@ -1175,10 +1489,8 @@ document.addEventListener('keydown', (e) => {
 document.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act],[data-page],[data-ask]');
   if (!b) return;
-  if (b.dataset.page) {
-    state.page = b.dataset.page;
-    render();
-  } else if (b.dataset.act) act(b.dataset.act);
+  if (b.dataset.page) setPage(b.dataset.page);
+  else if (b.dataset.act) act(b.dataset.act);
   else if (b.dataset.ask) {
     sendChat(b.dataset.ask);
   }
@@ -1365,7 +1677,7 @@ function paintLast() {
   }
   const m = state.chat[state.chat.length - 1],
     el = log.lastElementChild;
-  if (el) el.innerHTML = `<span class="sender">Пульс</span>${bubbleText(m)}${chatExtras(m)}`;
+  if (el) el.innerHTML = `<span class="sender">AI-buddy</span>${bubbleText(m)}${chatExtras(m)}`;
   scrollChat();
 }
 let chatBusy = false;
@@ -1529,4 +1841,11 @@ export {
   respond,
   state,
   save,
+  parseDT,
+  dkey,
+  dueOf,
+  isDebt,
+  debts,
+  currentPhase,
+  setPage,
 };

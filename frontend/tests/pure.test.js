@@ -78,7 +78,13 @@ describe('разбор данных бэкенда', () => {
       fields: { kind: 'day_off', date_from: '2026-11-27', date_to: '2026-11-28', comment: 'Экзамен' },
       history: [
         { at: '2026-11-13T09:00:00Z', from: '', to: 'draft', by: 'intern-1' },
-        { at: '2026-11-13T10:00:00Z', from: 'submitted', to: 'returned', by: 'mentor-1', comment: 'Укажи вуз' },
+        {
+          at: '2026-11-13T10:00:00Z',
+          from: 'submitted',
+          to: 'returned',
+          by: 'mentor-1',
+          comment: 'Укажи вуз',
+        },
         { at: '2026-11-13T11:00:00Z', from: 'approved', to: 'issued', by: 'system' },
       ],
     });
@@ -86,24 +92,81 @@ describe('разбор данных бэкенда', () => {
     expect(r.status).toBe('Возвращена');
     expect(r.approver).toBe('руководитель');
     expect(r.history[0]).toMatchObject({ title: 'Создан черновик', who: 'Александр Смирнов, стажёр' });
-    expect(r.history[1]).toMatchObject({ title: 'Наставник вернул на доработку', who: 'Мария Кузнецова, наставник', comment: 'Укажи вуз' });
+    expect(r.history[1]).toMatchObject({
+      title: 'Наставник вернул на доработку',
+      who: 'Мария Кузнецова, наставник',
+      comment: 'Укажи вуз',
+    });
     expect(r.history[2].who).toBe('Система');
-    const acc = app.mapReq({ id: 'ACC-1', type: 'access-requests', status: 'weird', fields: { system: 'vpn', level: 'admin' } });
+    const acc = app.mapReq({
+      id: 'ACC-1',
+      type: 'access-requests',
+      status: 'weird',
+      fields: { system: 'vpn', level: 'admin' },
+    });
     expect(acc.kind).toBe('Доступ: VPN (admin)');
     expect(acc.status).toBe('weird');
-    expect(app.mapReq({ id: 'X', type: 'absences', status: 'draft', fields: { kind: 'study', date_from: '2026-12-01' } }).kind).toBe(
-      'Учёба · 01.12.2026',
-    );
+    expect(
+      app.mapReq({
+        id: 'X',
+        type: 'absences',
+        status: 'draft',
+        fields: { kind: 'study', date_from: '2026-12-01' },
+      }).kind,
+    ).toBe('Учёба · 01.12.2026');
   });
 
   it('задачи, цели, имена и роли', () => {
-    const t = app.mapTask({ id: 't', user_id: 'intern-1', title: 'X', subtasks: [], when: 'M1', order: 1, status: 'confirmed', category: 'goals' });
-    expect(t).toMatchObject({ person: 'intern-1', phase: 'Первый месяц', done: true, desc: 'Цели', byMentor: false });
-    expect(app.mapTask({ id: 't', title: 'Y', subtasks: ['a', 'b'], when: 'X9', status: 'pending' })).toMatchObject({ desc: 'a · b', phase: 'X9' });
-    expect(app.mapGoal({ id: 'G', intern_id: 'i', title: 'T', deadline: '2026-12-31T00:00:00Z', status: 'at_risk' })).toMatchObject({
+    const t = app.mapTask({
+      id: 't',
+      user_id: 'intern-1',
+      title: 'X',
+      subtasks: [],
+      when: 'M1',
+      order: 1,
+      status: 'confirmed',
+      category: 'goals',
+    });
+    expect(t).toMatchObject({
+      person: 'intern-1',
+      phase: 'Первый месяц',
+      done: true,
+      desc: 'Цели',
+      byMentor: false,
+    });
+    expect(
+      app.mapTask({ id: 't', title: 'Y', subtasks: ['a', 'b'], when: 'X9', status: 'pending' }),
+    ).toMatchObject({ desc: 'a · b', phase: 'X9', subs: ['a', 'b'], goal: '' });
+    // шаг наставника к цели руководителя: цель — в хвосте названия
+    expect(app.mapTask({ id: 't', title: 'Сделать MR (цель: Первая задача)', when: 'W2' })).toMatchObject({
+      title: 'Сделать MR',
+      goal: 'Первая задача',
+    });
+    expect(
+      app.mapGoal({
+        id: 'G',
+        intern_id: 'i',
+        title: 'T',
+        deadline: '2026-12-31T00:00:00Z',
+        status: 'at_risk',
+      }),
+    ).toMatchObject({
       deadline: '31.12.2026',
       deadlineRaw: '2026-12-31',
       status: 'Под риском',
+      period: '',
+    });
+    // период цели хранится в начале описания
+    expect(
+      app.mapGoal({
+        id: 'G',
+        title: 'T',
+        description: 'Период: 2026-11-16 — 2026-12-15. Компонент принят',
+        status: 'on_track',
+      }),
+    ).toMatchObject({
+      period: '16.11.2026 — 15.12.2026',
+      criteria: 'Компонент принят',
     });
     expect(app.roleOf('lead-1')).toBe('руководитель');
     expect(app.roleOf('hr-1')).toBe('HR BP');
@@ -116,6 +179,28 @@ describe('разбор данных бэкенда', () => {
     expect(app.nameOf('mentor-9')).toBe('Наставник');
     expect(app.nameOf('system')).toBe('Система');
     expect(app.nameOf('zzz')).toBe('zzz');
+  });
+
+  it('даты: разбор времени из бэкенда, сроки этапов от даты старта, долги', () => {
+    expect(app.dkey(app.parseDT('2026-11-13 11:58:09+00'))).toBe(app.dkey(new Date('2026-11-13T11:58:09Z')));
+    expect(app.dkey(app.parseDT('2026-11-04'))).toBe('2026-11-04');
+    expect(app.parseDT('')).toBe(null);
+    expect(app.parseDT('не дата')).toBe(null);
+    app.state.people = [{ id: 'i', startRaw: '2026-11-04' }];
+    app.state.tasks = [
+      { id: 'a', person: 'i', when: 'W1', status: 'pending', done: false },
+      { id: 'b', person: 'i', when: 'W1', status: 'done_by_intern', done: false },
+      { id: 'c', person: 'i', when: 'AFTER_M3', status: 'pending', done: false },
+    ];
+    expect(app.dkey(app.dueOf(app.state.tasks[0]))).toBe('2026-11-10'); // последний день первой недели
+    expect(app.dueOf(app.state.tasks[2])).toBe(null);
+    expect(app.isDebt(app.state.tasks[0])).toBe(true); // «сегодня» в тестах — 15.11
+    expect(app.isDebt(app.state.tasks[1])).toBe(false); // ждёт наставника — не долг
+    expect(app.debts('i').map((t) => t.id)).toEqual(['a']);
+    expect(app.currentPhase('i')).toBe('AFTER_M3'); // есть только W1 и «после 3 месяцев»
+    expect(app.currentPhase('nobody')).toBe('');
+    app.state.people = [{ id: 'i' }];
+    expect(app.currentPhase('i')).toBe('W1'); // без даты старта — первый этап
   });
 
   it('мелкие помощники', () => {
@@ -137,8 +222,8 @@ describe('разбор данных бэкенда', () => {
   });
 
   it('запасные ответы чата, когда AI-сервис недоступен', () => {
-    expect(app.respond('нужен доступ в jira')).toMatch(/Мои заявки/);
-    expect(app.respond('хочу отгул')).toMatch(/отгул/i);
+    expect(app.respond('нужен доступ в jira')).toMatch(/доступ/);
+    expect(app.respond('хочу отгул')).toMatch(/заявление/i);
     expect(app.respond('что делать дальше?')).toMatch(/следующий шаг|Все шаги/);
     expect(app.respond('расскажи анекдот')).toMatch(/наставнику/);
   });

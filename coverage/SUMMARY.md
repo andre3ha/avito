@@ -1,12 +1,12 @@
 # Покрытие кода тестами
 
-Сгенерировано `scripts/coverage.sh` 14.11.2026 12:00.
+Сгенерировано `scripts/coverage.sh` 15.11.2026 18:39.
 
 | Часть | Код | Покрытие | Отчёт |
 |---|---|---|---|
 | Бэкенд (Go) | `main.go` | **88.4%** | `coverage/backend.html` |
-| Агент, RAG, ИИ-крон, MCP (Python) | `ai/app/` | **93.7%** | `coverage/ai/index.html` |
-| Интерфейс (JavaScript) | `frontend/app.js` | **99.5%** | `coverage/frontend/index.html` |
+| Агент, RAG, ИИ-крон, MCP (Python) | `ai/app/` | **93.6%** | `coverage/ai/index.html` |
+| Интерфейс (JavaScript) | `frontend/app.js` | **99.4%** | `coverage/frontend/index.html` |
 
 Go считает покрытие по инструкциям (statements), Python и JavaScript — по строкам.
 В расчёт входит только код команды: без зависимостей, сгенерированного кода и самих тестов.

@@ -424,3 +424,27 @@ func TestStoreRejectsBadData(t *testing.T) {
 		t.Fatal("missing tracks")
 	}
 }
+
+// Маршрут стажёра Backend собран из Excel-чек-листа: пункты направления — самостоятельные
+// шаги с подпунктами; руководитель видит шаги стажёра в контексте (экран «Команда»).
+func TestTrackChecklistAndContextTasks(t *testing.T) {
+	_, h := setup(t)
+	_, c := call(t, h, "lead-1", "GET", "/api/v1/users/intern-1/context", nil)
+	tasks, ok := c["tasks"].([]any)
+	if !ok || len(tasks) != int(c["tasks_total"].(float64)) || len(tasks) < 40 {
+		t.Fatal("context tasks", len(tasks), c["tasks_total"])
+	}
+	var avitoCli, agile bool
+	for _, x := range tasks {
+		task := x.(map[string]any)
+		switch task["title"] {
+		case "Настрой avito-cli":
+			avitoCli = task["when"] == "W1"
+		case "Курс про Agile-инструменты":
+			agile = len(task["subtasks"].([]any)) == 2 && task["when"] == "M1"
+		}
+	}
+	if !avitoCli || !agile {
+		t.Fatal("checklist items from Excel", avitoCli, agile)
+	}
+}
